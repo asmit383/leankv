@@ -10,6 +10,10 @@ results/
 *.bin
 .env
 
+# generated on AMD boxes (hipified sources, run logs)
+leankv/teal/kernels/hip/
+leankv/teal/kernels/cuda/logs_amd/
+
 # personal / local-only (never push)
 interview.md
 reply_draft.md

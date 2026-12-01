@@ -9,14 +9,13 @@ Prefill (seq_len>1) falls back to dense, matching how TEAL is used at B=1.
 """
 import warnings, os, logging
 warnings.filterwarnings("ignore")
-os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import argparse, torch, torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 import transformers
 transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from torch.utils.cpp_extension import load
+from ext_build import load_ext
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="TinyLlama/TinyLlama-1.1B-Chat-v1.0")
@@ -27,8 +26,7 @@ args = ap.parse_args()
 
 DEV = "cuda"
 print(f"loading CUDA kernel + model ({args.model}) ...")
-cuda = load(name="sparse_gemv_ext", sources=["sparse_gemv_ext.cu"],
-            extra_cuda_cflags=["-O3", "-arch=sm_89"], verbose=False)
+cuda = load_ext("sparse_gemv_ext")
 
 tok = AutoTokenizer.from_pretrained(args.model)
 one = tok(args.prompt, return_tensors="pt").input_ids[:, -1:].to(DEV)   # [1,1] decode step

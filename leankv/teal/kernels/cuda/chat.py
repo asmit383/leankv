@@ -9,12 +9,12 @@ Usage:
 """
 import warnings, os, logging, sys, time, json, argparse
 warnings.filterwarnings("ignore")
-os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"; os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import torch, torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from torch.utils.cpp_extension import load
+from ext_build import load_ext, prepare_weights
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-Instruct-v0.3")
@@ -22,6 +22,8 @@ ap.add_argument("--thresholds", default="thresholds_uniform.json")
 ap.add_argument("--blockk", type=int, default=128)
 ap.add_argument("--maxtok", type=int, default=200)
 ap.add_argument("--once", action="store_true", help="read one prompt from stdin and exit")
+ap.add_argument("--ext", default="sparse_int4_ext_gs", help="GEMV extension source")
+ap.add_argument("--fused-decode", action="store_true", help="fuse Mistral RoPE and cache writes on ROCm, plus RMSNorm on MI350X")
 args = ap.parse_args()
 DEV, GS, MAXLEN = "cuda", 128, 2048
 
@@ -29,8 +31,7 @@ TH = json.load(open(args.thresholds)) if os.path.exists(args.thresholds) else {}
 def tget(i, k): return TH.get(f"{i}_{k}", 0.0)
 
 print("loading model + int4 kernel ...", file=sys.stderr)
-ext = load(name=f"chat_gs_bk{args.blockk}", sources=["sparse_int4_ext_gs.cu"],
-           extra_cuda_cflags=["-O3", "-arch=sm_89", f"-DBLOCK_K={args.blockk}"], verbose=False)
+ext = load_ext(args.ext, args.blockk)
 tok = AutoTokenizer.from_pretrained(args.model)
 model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(DEV).eval()
 def dec(x): return x.shape[0] == 1 and x.shape[1] == 1
@@ -42,7 +43,8 @@ def quantize_int4(W):
     sc = (Wg.abs().amax(2, keepdim=True) / 7).clamp_min(1e-8)
     q = (Wg / sc).round().clamp(-8, 7).reshape(out, inn)
     u = (q + 8).to(torch.uint8).t().contiguous()
-    return (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous().to(DEV), sc.squeeze(2).t().contiguous().half().to(DEV)
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return prepare_weights(ext, packed.to(DEV)), sc.squeeze(2).t().contiguous().half().to(DEV)
 
 @torch.no_grad()
 def single(mod, tv):
@@ -66,6 +68,10 @@ def install(model):
         at.k_proj.forward = (lambda x, st=st: st["k"] if dec(x) else F.linear(x, st["wk"]))
         at.v_proj.forward = (lambda x, st=st: st["v"] if dec(x) else F.linear(x, st["wv"]))
         single(at.o_proj, tget(i, "o"))
+        if args.fused_decode:
+            from mistral_decode import install_mlp
+            if install_mlp(mlp, quantize_int4, ext, tget(i, "gateup"), tget(i, "down")):
+                continue
         Wp2, Sc2 = quantize_int4(torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], 0))
         gt = {"W": Wp2, "S": Sc2, "ng": mlp.gate_proj.out_features, "u": None,
               "t": tget(i, "gateup"), "wg": mlp.gate_proj.weight.data, "wu": mlp.up_proj.weight.data}
@@ -80,27 +86,43 @@ def install(model):
 
 install(model)
 cfg = model.config
-cache = StaticCache(config=cfg, max_batch_size=1, max_cache_len=MAXLEN, device=DEV, dtype=torch.float16)
-si = torch.zeros((1, 1), dtype=torch.long, device=DEV)
-sp = torch.zeros((1,), dtype=torch.long, device=DEV)
-pid = torch.zeros((1, 1), dtype=torch.long, device=DEV)
-def step(): return model(si, position_ids=pid, cache_position=sp, past_key_values=cache, use_cache=True).logits
+if args.fused_decode:
+    from mistral_decode import install_decode_ops
+    install_decode_ops(model, MAXLEN)
 
-# capture the decode graph once (warmup on a side stream, then capture)
-print("capturing CUDA graph ...", file=sys.stderr)
-warm = tok("hello world", return_tensors="pt").input_ids.to(DEV)
-with torch.no_grad():
-    model(warm, position_ids=torch.arange(warm.shape[1], device=DEV).unsqueeze(0),
-          cache_position=torch.arange(warm.shape[1], device=DEV), past_key_values=cache, use_cache=True)
-s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
-with torch.cuda.stream(s), torch.no_grad():
-    for i in range(3):
-        si.fill_(1); sp.fill_(warm.shape[1] + i); pid.fill_(warm.shape[1] + i); step()
-torch.cuda.current_stream().wait_stream(s)
-g = torch.cuda.CUDAGraph()
-si.fill_(1); sp.fill_(0); pid.fill_(0)
-with torch.cuda.graph(g), torch.no_grad():
-    so = step()
+graphs = {}
+
+
+@torch.no_grad()
+def graph_for_turn(required):
+    capacity = next(size for size in (256, 512, 1024, MAXLEN) if required <= size)
+    if capacity in graphs:
+        return graphs[capacity]
+
+    print(f"Capturing {capacity}-token decode graph ...", file=sys.stderr)
+    cache = StaticCache(config=cfg, max_batch_size=1, max_cache_len=capacity,
+                        device=DEV, dtype=torch.float16)
+    token = torch.ones((1, 1), dtype=torch.long, device=DEV)
+    slot = torch.zeros((1,), dtype=torch.long, device=DEV)
+
+    def step():
+        logits = model(token, position_ids=slot.view(1, 1), cache_position=slot,
+                       past_key_values=cache, use_cache=True).logits
+        return logits[:, -1].argmax(-1, keepdim=True)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for i in range(3):
+            slot.fill_(i)
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        next_token = step()
+    graphs[capacity] = cache, token, slot, graph, next_token
+    return graphs[capacity]
+
 
 messages = []  # conversation history (multi-turn)
 
@@ -111,8 +133,13 @@ def generate(user_msg):
     if ids.shape[1] >= MAXLEN - args.maxtok:      # conversation too long → start fresh
         del messages[:-1]
         ids = tok.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(DEV)
-    cache.reset()
+    if ids.shape[1] + args.maxtok > MAXLEN:
+        messages.pop()
+        print(f"Prompt plus requested output exceeds the {MAXLEN}-token cache.", file=sys.stderr)
+        return
     P = ids.shape[1]
+    cache, token, slot, graph, next_token = graph_for_turn(P + args.maxtok)
+    cache.reset()
     ar = torch.arange(P, device=DEV)
     nxt = model(ids, position_ids=ar.unsqueeze(0), cache_position=ar,
                 past_key_values=cache, use_cache=True).logits[:, -1].argmax(-1, keepdim=True)
@@ -124,8 +151,11 @@ def generate(user_msg):
         out.append(tid)
         txt = tok.decode(out)
         sys.stdout.write(txt[printed:]); sys.stdout.flush(); printed = len(txt)
-        si.copy_(nxt); sp.fill_(P + i); pid.fill_(P + i); g.replay()
-        nxt = so[:, -1].argmax(-1, keepdim=True)
+        token.copy_(nxt)
+        slot.fill_(P + i)
+        graph.replay()
+        nxt = next_token
+    torch.cuda.synchronize()
     dt = time.time() - t0
     messages.append({"role": "assistant", "content": tok.decode(out, skip_special_tokens=True)})
     print(f"\n\033[90m[{len(out)} tokens · {len(out)/dt:.1f} tok/s]\033[0m")

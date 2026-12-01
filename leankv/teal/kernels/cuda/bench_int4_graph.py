@@ -6,12 +6,12 @@ token. Compares eager vs graphed tok/s on the same int4-quantized model.
 """
 import warnings, os, logging, time
 warnings.filterwarnings("ignore")
-os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"; os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import argparse, torch, torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from torch.utils.cpp_extension import load
+from ext_build import load_ext
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-v0.3")
@@ -22,8 +22,7 @@ ap.add_argument("--fp16", action="store_true", help="skip int4 ext, capture stoc
 args = ap.parse_args()
 DEV, GS = "cuda", 128
 
-ext = load(name="sparse_int4_ext_gs", sources=["sparse_int4_ext_gs.cu"],
-           extra_cuda_cflags=["-O3", "-arch=sm_89"], verbose=False)
+ext = load_ext("sparse_int4_ext_gs")
 tok = AutoTokenizer.from_pretrained(args.model)
 model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16,
                                              attn_implementation="sdpa").to(DEV).eval()

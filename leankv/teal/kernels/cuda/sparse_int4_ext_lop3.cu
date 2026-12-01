@@ -13,8 +13,13 @@
 #define BLOCK_K 512      // override with -DBLOCK_K=N to tune split-K
 #endif
 
+// NVIDIA: one LOP3 instruction. AMD CDNA has no LOP3 — plain and+or, same bits.
 __device__ __forceinline__ uint32_t lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+#ifdef __HIP_PLATFORM_AMD__
+    return (a & b) | c;
+#else
     uint32_t d; asm("lop3.b32 %0,%1,%2,%3,0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d;
+#endif
 }
 
 __global__ void int4_lop3(float *__restrict__ y, const half *__restrict__ x,

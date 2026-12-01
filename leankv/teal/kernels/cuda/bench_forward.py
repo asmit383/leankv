@@ -6,13 +6,12 @@ threshold=0 (pure overhead cost, full dense work), and kernel with sparsity
 """
 import warnings, os, logging, time
 warnings.filterwarnings("ignore")
-os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import argparse, torch, torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from torch.utils.cpp_extension import load
+from ext_build import load_ext
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="TinyLlama/TinyLlama-1.1B-Chat-v1.0")
@@ -21,8 +20,7 @@ ap.add_argument("--prompt", default="Explain memory-bound GPU kernels in detail:
 args = ap.parse_args()
 
 DEV = "cuda"
-cuda = load(name="sparse_gemv_ext", sources=["sparse_gemv_ext.cu"],
-            extra_cuda_cflags=["-O3", "-arch=sm_89"], verbose=False)
+cuda = load_ext("sparse_gemv_ext")
 tok = AutoTokenizer.from_pretrained(args.model)
 model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(DEV).eval()
 

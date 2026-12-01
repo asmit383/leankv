@@ -7,12 +7,12 @@ Measures decode tok/s vs dense and reports correctness (coherent text).
 """
 import warnings, os, logging, time
 warnings.filterwarnings("ignore")
-os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9"; os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import argparse, torch, torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from torch.utils.cpp_extension import load
+from ext_build import load_ext, prepare_weights
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-v0.3")
@@ -24,11 +24,7 @@ ap.add_argument("--blockk", type=int, default=0, help="override BLOCK_K (split-K
 args = ap.parse_args()
 DEV, GS = "cuda", 128
 
-_flags = ["-O3", "-arch=sm_89"]
-_name = args.ext
-if args.blockk:
-    _flags.append(f"-DBLOCK_K={args.blockk}"); _name = f"{args.ext}_bk{args.blockk}"
-ext = load(name=_name, sources=[args.ext + ".cu"], extra_cuda_cflags=_flags, verbose=False)
+ext = load_ext(args.ext, args.blockk)
 tok = AutoTokenizer.from_pretrained(args.model)
 model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(DEV).eval()
 
@@ -41,7 +37,7 @@ def quantize_int4(W):
     u = (q + 8).to(torch.uint8).t().contiguous()
     packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
     scales = scale.squeeze(2).t().contiguous().half()
-    return packed.to(DEV), scales.to(DEV)
+    return prepare_weights(ext, packed.to(DEV)), scales.to(DEV)
 
 thr = args.thr
 def dec(x): return x.shape[0] == 1 and x.shape[1] == 1     # single-token decode?

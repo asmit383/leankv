@@ -5,7 +5,9 @@ product where the GPU spends all its time moving the weight matrix through HBM.
 This repo takes that kernel from **Triton** down to **raw CUDA** (one level lower),
 then adds **int4 weights** — the byte-reduction lever a plain fp16 kernel can't reach.
 
-All numbers measured on **NVIDIA L4** (300 GB/s HBM), shape 14336×4096, 40% activation sparsity.
+**AMD MI350X:** Mistral-7B base reached **299–306 tokens/s** at batch size one and 50% calibrated activation sparsity. WikiText-2 perplexity was **6.545**, versus **5.051** for dense FP16. [AMD benchmarks, experiments and setup](README_AMD.md)
+
+The kernel comparison below was measured on **NVIDIA L4** (300 GB/s HBM), shape 14336×4096, 40% activation sparsity.
 
 ## The comparison
 
@@ -139,8 +141,7 @@ python3 chat.py --thresholds thresholds.json          # interactive, streaming
 - **LOP3 unpack** done (~1.06× kernel, negligible in-model — decode is bandwidth/occupancy
   bound, not unpack bound).
 - **CUDA graphs** help only after fusion+tuning make decode launch-bound (1.02× → 1.2–2×).
-- **HIP kernel not run on AMD hardware** yet (no MI300X). All numbers are NVIDIA L4;
-  MI300X (~5.3 TB/s) / H200 (4.8 TB/s, ~16× the bandwidth) is the real next multiplier.
+- **AMD:** The MI350X decode path runs on ROCm. [Measurements and reproduction steps](README_AMD.md)
 
 ---
 

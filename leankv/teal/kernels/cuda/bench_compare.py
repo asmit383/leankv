@@ -4,13 +4,12 @@ Measures correctness (both vs dense reference), latency, and effective HBM
 bandwidth in the batch-1 memory-bound decode regime.
 """
 import time, torch
-from torch.utils.cpp_extension import load
+from ext_build import load_ext
 
 # Triton kernel under test (uploaded alongside this file).
 from sparse_gemv_triton import sparse_gemv as triton_sparse_gemv, prepare_weight_for_sparse_gemv
 
-cuda = load(name="sparse_gemv_ext", sources=["sparse_gemv_ext.cu"],
-            extra_cuda_cflags=["-O3", "-arch=sm_89"], verbose=False)
+cuda = load_ext("sparse_gemv_ext")
 
 DEV = "cuda"
 THRESH = 0.5
