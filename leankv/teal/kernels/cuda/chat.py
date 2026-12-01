@@ -144,7 +144,8 @@ def generate(user_msg):
     nxt = model(ids, position_ids=ar.unsqueeze(0), cache_position=ar,
                 past_key_values=cache, use_cache=True).logits[:, -1].argmax(-1, keepdim=True)
     out, printed = [], 0
-    torch.cuda.synchronize(); t0 = time.time()
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
     for i in range(args.maxtok):
         tid = nxt.item()
         if tid == tok.eos_token_id: break
@@ -156,9 +157,9 @@ def generate(user_msg):
         graph.replay()
         nxt = next_token
     torch.cuda.synchronize()
-    dt = time.time() - t0
+    dt = time.perf_counter() - t0
     messages.append({"role": "assistant", "content": tok.decode(out, skip_special_tokens=True)})
-    print(f"\n\033[90m[{len(out)} tokens · {len(out)/dt:.1f} tok/s]\033[0m")
+    print(f"\nDecode speed: {len(out)/dt:.1f} tok/s ({len(out)} output tokens in {dt:.3f} s)", flush=True)
 
 if args.once:
     generate(sys.stdin.read().strip()); sys.exit(0)
