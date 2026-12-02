@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
 from ext_build import load_ext, prepare_weights
+from mistral_qkv import install_qkv
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-v0.3")
@@ -54,18 +55,7 @@ def install_single(mod, tv):
 def install_fused(model):
     for i, layer in enumerate(model.model.layers):
         at, mlp = layer.self_attn, layer.mlp
-        Wp, Sc = quantize_int4(torch.cat([at.q_proj.weight, at.k_proj.weight, at.v_proj.weight], 0))
-        st = {"W": Wp, "S": Sc, "nq": at.q_proj.out_features, "nk": at.k_proj.out_features, "k": None, "v": None,
-              "t": tget(i, "qkv"), "wq": at.q_proj.weight.data, "wk": at.k_proj.weight.data, "wv": at.v_proj.weight.data}
-        def q_fwd(x, st=st):
-            if dec(x):
-                y = ext.sparse_int4_gemv(x, st["W"], st["S"], st["t"]); nq, nk = st["nq"], st["nk"]
-                st["k"] = y[..., nq:nq + nk].contiguous(); st["v"] = y[..., nq + nk:].contiguous()
-                return y[..., :nq].contiguous()
-            return F.linear(x, st["wq"])
-        at.q_proj.forward = q_fwd
-        at.k_proj.forward = (lambda x, st=st: st["k"] if dec(x) else F.linear(x, st["wk"]))
-        at.v_proj.forward = (lambda x, st=st: st["v"] if dec(x) else F.linear(x, st["wv"]))
+        install_qkv(at, quantize_int4, ext, tget(i, "qkv"), args.fused_decode and args.blockk == 64)
         install_single(at.o_proj, tget(i, "o"))
         if args.fused_decode:
             from mistral_decode import install_mlp

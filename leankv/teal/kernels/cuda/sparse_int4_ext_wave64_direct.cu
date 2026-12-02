@@ -13,11 +13,51 @@
 static_assert(BLOCK_K >= 16 && 128 % BLOCK_K == 0, "BLOCK_K must be 16, 32, 64 or 128");
 
 namespace {
+struct Rotary {
+    const half* cos;
+    const half* sin;
+    const int64_t* position;
+    const int64_t* slot;
+    half* keys;
+    half* values;
+    int capacity;
+};
+
+__device__ __forceinline__ half mul_round(half x, half y) {
+    // Keep both products at fp16 precision before adding, as in _rotate_and_store.
+#ifdef __HIP_PLATFORM_AMD__
+    unsigned bits = __half_as_ushort(__hmul(x, y));
+    asm volatile("" : "+v"(bits));
+    return __ushort_as_half(static_cast<unsigned short>(bits));
+#else
+    return __hmul_rn(x, y);
+#endif
+}
+__device__ void store_rope(half* query, int col, half a, half b, const Rotary& rope) {
+    if (col >= 5120) {
+        const int v = col - 5120;
+        const int index = (v / 128 * rope.capacity + *rope.slot) * 128 + v % 128;
+        rope.values[index] = a;
+        rope.values[index + 1] = b;
+        return;
+    }
+    const bool key = col >= 4096;
+    const int relative = key ? col - 4096 : col;
+    const int d = (relative % 128) / 2;
+    const int frequency = *rope.position * 128 + d;
+    const half c = rope.cos[frequency], s = rope.sin[frequency];
+    half u = __hsub(mul_round(a, c), mul_round(b, s));
+    half v = __hadd(mul_round(b, c), mul_round(a, s));
+    half* dest = key ? rope.keys + (relative / 128 * rope.capacity + *rope.slot) * 128 :
+                       query + (relative / 128) * 128;
+    dest[d] = u; dest[d + 64] = v;
+}
+
 
 template<int Outputs, bool AddResidual = false, bool Gate = false,
-         int FixedSplits = 0, int columns = 4, int threads = 256>
+         int FixedSplits = 0, int columns = 4, int threads = 256, bool Rotate = false>
 __global__ void project(half* y, const half* x, const uint8_t* weights,
-                        const half* scales, float threshold, int n, int runtime_splits, const half* residual) {
+                        const half* scales, float threshold, int n, int runtime_splits, const half* residual, Rotary rope = {}) {
     const int splits = FixedSplits ? FixedSplits : runtime_splits;
     constexpr int pack = 32 / Outputs;  // input rows in one 16-byte load
     using Word = typename std::conditional<Outputs == 2, uint8_t, uint16_t>::type;
@@ -37,9 +77,15 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
             size_t index = (((size_t)blockIdx.x * (BLOCK_K / pack) + chunk) * splits + split)
                            * columns + lane_col;
             const Chunk w = reinterpret_cast<const Chunk*>(weights)[index];
+            struct alignas(16) InputChunk { half values[pack]; };
+            InputChunk xs;
+            if constexpr (Gate || AddResidual)
+                xs = reinterpret_cast<const InputChunk*>(x)[split * (BLOCK_K / pack) + chunk];
             #pragma unroll
             for (int i = 0; i < pack; ++i) {
-                float a = __half2float(x[split * BLOCK_K + chunk * pack + i]);
+                float a;
+                if constexpr (Gate || AddResidual) a = __half2float(xs.values[i]);
+                else a = __half2float(x[split * BLOCK_K + chunk * pack + i]);
                 if (fabsf(a) <= threshold) a = 0.f;
                 #pragma unroll
                 for (int j = 0; j < Outputs; ++j) {
@@ -72,7 +118,10 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
             if (row == 0) {
                 half result = __float2half(sum);
                 if (AddResidual) result = __hadd(result, residual[col + j]);
-                if constexpr (Gate) {
+                if constexpr (Rotate) {
+                    if (j == 0) activated = result;
+                    else store_rope(y, col, activated, result, rope);
+                } else if constexpr (Gate) {
                     if (j % 2 == 0) {
                         const float a = __half2float(result);
                         activated = __float2half(a / (1.f + expf(-a)));
@@ -143,6 +192,8 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
     const size_t shared = (size_t)splits * columns * outputs * sizeof(float);
     TORCH_CHECK(shared <= 65536, "projection exceeds 64 KiB of workgroup shared memory");
     auto input = x.contiguous();
+    if ((gate || residual.has_value()) && reinterpret_cast<uintptr_t>(input.data_ptr()) % 16)
+        input = input.clone();
     auto y = torch::empty({1, 1, gate ? n/2 : n}, x.options().dtype(torch::kHalf));
     auto dst = reinterpret_cast<half*>(y.data_ptr<at::Half>());
     auto src = reinterpret_cast<const half*>(input.data_ptr<at::Half>());
@@ -166,10 +217,38 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }
+
+torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double threshold,
+                  torch::Tensor cos, torch::Tensor sin, torch::Tensor position, torch::Tensor slot,
+                  torch::Tensor keys, torch::Tensor values) {
+    TORCH_CHECK(BLOCK_K == 64 && x.is_cuda() && x.is_contiguous() && x.numel()==4096 &&
+        w.sizes()==at::IntArrayRef({768,4,64,4,16,1}) && w.scalar_type()==torch::kInt8 &&
+        scales.sizes()==at::IntArrayRef({32,6144}) && keys.dim()==4 && keys.size(0)==1 &&
+        keys.size(1)==8 && keys.size(3)==128 && keys.sizes()==values.sizes() &&
+        cos.dim()==3 && cos.size(0)==1 && cos.size(2)==128 && cos.sizes()==sin.sizes() &&
+        cos.size(1) >= keys.size(2) && position.numel() == 1 && slot.numel() == 1, "invalid QKV decode layout");
+    for(const auto& tensor : {w,scales,cos,sin,position,slot,keys,values})
+        TORCH_CHECK(tensor.device()==x.device() && tensor.is_contiguous(),"invalid QKV device or strides");
+    c10::cuda::CUDAGuard guard(x.device());
+    auto y = torch::empty_like(x);
+    Rotary rope{reinterpret_cast<const half*>(cos.data_ptr<at::Half>()),
+                reinterpret_cast<const half*>(sin.data_ptr<at::Half>()),
+                position.data_ptr<int64_t>(),slot.data_ptr<int64_t>(),
+                reinterpret_cast<half*>(keys.data_ptr<at::Half>()),
+                reinterpret_cast<half*>(values.data_ptr<at::Half>()),static_cast<int>(keys.size(2))};
+    project<2,false,false,64,4,256,true><<<768,256,2048,at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<half*>(y.data_ptr<at::Half>()),reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+        static_cast<const uint8_t*>(w.const_data_ptr()),reinterpret_cast<const half*>(scales.data_ptr<at::Half>()),
+        threshold,6144,64,nullptr,rope);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("fused_mistral_mlp") = true;
+    m.def("qkv_rope", &qkv);
     m.def("pack_weights", &pack_weights, "Tile packed int4 weights once before decode");
     m.def("sparse_int4_gemv", &gemv, pybind11::arg("x"), pybind11::arg("weights"),
           pybind11::arg("scales"), pybind11::arg("threshold"), pybind11::arg("residual") = std::nullopt,

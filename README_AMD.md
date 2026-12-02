@@ -1,6 +1,6 @@
 # LeanKV on AMD Instinct MI350X
 
-On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. Mistral-7B-Instruct-v0.3 streamed a 128-token reply at **297.1 tokens/s** with its own 40% calibration.
+On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
 
 ## What was timed
 
@@ -65,9 +65,25 @@ The default dynamic-cache generation path can diverge. At split-K 128, graph/eag
 
 A 4 GiB streaming-read test reached **6.47 TB/s**. The current layout implies about 3.49 GB of packed projection weights, 0.109 GB of scales and a 0.268 GB FP16 vocabulary head per token before attention and intermediate traffic. At 600 tok/s the full budget is 1.67 ms/token. Sustained graph decode at that rate remains an optimization target.
 
+## Follow-up on a freshly deployed MI350X
+
+Using Mistral-7B-Instruct-v0.3 and a fresh 40% calibration, the original streamed reply reached **298.4 tok/s**. Replaying the same 128 steps with token IDs held on the GPU reached **316.1 tok/s**, including a device-side copy to record each ID. Both passes produced identical IDs. Token readback and rendering accounted for approximately 0.19 ms/step in that comparison.
+
+| Chat change | Result |
+|---|---|
+| Submit the next decode before rendering the current token | 312.8–313.4 tok/s across three repeats on each of two long replies in the paired kernel test |
+| Fuse QKV projection, rotary embedding and KV writes, rounding both rotary products to FP16 | 325.7–326.4 tok/s in the same test |
+| Add vectorized activation reads for the fused MLP | 328.2–328.6 tok/s in the paired test. The integrated chat command measured 325.7 tok/s streamed and 330.0 with device-resident IDs. |
+| Capture 2, 4 or 8 tokens per graph | No consistent long-reply gain. An eight-step graph fell to about 78 tok/s on a two-token answer because it continued decoding past EOS. |
+| Replace the projection with row-major Triton reductions or matrix-core tiles | The candidates changed the order of accumulation. The row-major gate/up kernel needed at least 32 µs versus about 28 µs for the existing projection in the synthetic sweep. Both prototypes stayed experimental. |
+
+The three chat configurations in the paired kernel test produced the same token sequences for a 128-token reply, a 125-token reply, and a two-token reply that stopped at EOS. An isolated GPU check covering 128 positions found zero differing elements in the projection, rotated queries, keys or values. The throughput measurements exclude prefill. The perplexities above are from the original calibration. [Instruct thresholds used for the follow-up](leankv/teal/kernels/cuda/thresholds_instruct40.json)
+
+The integrated base-model graph at the original 50% target measured **315.7 and 315.3 tok/s**. Both prompts matched static-cache eager generation for 128/128 tokens. Default dynamic-cache generation matched 10/128 and 32/128 respectively. A separate comparison against the unfused rotary/cache operation also matched 128/128 on each prompt.
+
 ## Reproduce on an MI350X
 
-Run from the repository root on a machine with ROCm 7.2 and Python 3.12. The setup script installs the pinned environment and downloads both Mistral checkpoints. Set `VENV` if the default `/root/venv` is unsuitable.
+Run from the repository root on a machine with ROCm 7.2 and Python 3.12. The setup script installs the pinned environment and downloads both Mistral checkpoints. On the Runcrate image that pins PyTorch 2.11 through system pip configuration, run `PIP_CONFIG_FILE=/dev/null ./setup_amd.sh` for the pinned environment. Set `VENV` if the default `/root/venv` is unsuitable.
 
 ```bash
 cd leankv/teal/kernels/cuda
@@ -95,3 +111,5 @@ python chat.py --model mistralai/Mistral-7B-Instruct-v0.3 \
 ```
 
 Use `--once --maxtok 128` with a prompt on standard input to reproduce streaming timing. The measured prompt was “List 20 everyday uses of computers and explain each one in a full sentence.” Run comparisons sequentially on an idle GPU and retain output tokens alongside timings.
+
+Use the checked-in `thresholds_instruct40.json` to reproduce the follow-up. Add `--profile-replay` to chat to compare the streamed turn against GPU-resident outputs, or `--once --trace-replay trace.json` to also trace up to eight graph steps.

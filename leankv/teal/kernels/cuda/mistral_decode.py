@@ -50,13 +50,16 @@ def _wrap_attention(attn, cos, sin):
             return original(hidden_states, attention_mask, position_ids, past_key_value,
                             output_attentions, use_cache, cache_position, **kwargs)
         values = past_key_value.value_cache[self.layer_idx]
-        q = self.q_proj(hidden_states)
-        k = self.k_proj(hidden_states)
-        v = self.v_proj(hidden_states)
-        query = torch.empty_like(q)
-        _rotate_and_store[(self.num_heads + self.num_key_value_heads,)](
-            q, k, v, query, keys, values, cos, sin, position_ids, cache_position,
-            self.num_heads, self.head_dim, keys.size(2), num_warps=1, enable_fp_fusion=False)
+        if hasattr(self, "_leankv_qkv"):
+            query = self._leankv_qkv(hidden_states, cos, sin, position_ids, cache_position, keys, values)
+        else:
+            q = self.q_proj(hidden_states)
+            k = self.k_proj(hidden_states)
+            v = self.v_proj(hidden_states)
+            query = torch.empty_like(q)
+            _rotate_and_store[(self.num_heads + self.num_key_value_heads,)](
+                q, k, v, query, keys, values, cos, sin, position_ids, cache_position,
+                self.num_heads, self.head_dim, keys.size(2), num_warps=1, enable_fp_fusion=False)
         mask = attention_mask[..., :keys.size(2)] if attention_mask is not None else None
         # Give each KV head its own batch entry so the query groups can share
         # the cache through zero-stride views during single-token attention.

@@ -15,6 +15,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
 from ext_build import load_ext, prepare_weights
+from mistral_qkv import install_qkv
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-Instruct-v0.3")
@@ -22,9 +23,15 @@ ap.add_argument("--thresholds", default="thresholds_uniform.json")
 ap.add_argument("--blockk", type=int, default=128)
 ap.add_argument("--maxtok", type=int, default=200)
 ap.add_argument("--once", action="store_true", help="read one prompt from stdin and exit")
+ap.add_argument("--profile-replay", action="store_true",
+                help="repeat each streamed turn with GPU-resident tokens and check every output ID")
+ap.add_argument("--trace-replay", metavar="PATH",
+                help="also export a PyTorch CPU/GPU trace of a separate replay pass (requires --once)")
 ap.add_argument("--ext", default="sparse_int4_ext_gs", help="GEMV extension source")
 ap.add_argument("--fused-decode", action="store_true", help="fuse Mistral RoPE and cache writes on ROCm, plus RMSNorm on MI350X")
 args = ap.parse_args()
+if args.trace_replay and not args.once:
+    ap.error("--trace-replay requires --once so later turns cannot overwrite the trace")
 DEV, GS, MAXLEN = "cuda", 128, 2048
 
 TH = json.load(open(args.thresholds)) if os.path.exists(args.thresholds) else {}
@@ -55,18 +62,7 @@ def single(mod, tv):
 def install(model):
     for i, L in enumerate(model.model.layers):
         at, mlp = L.self_attn, L.mlp
-        Wp, Sc = quantize_int4(torch.cat([at.q_proj.weight, at.k_proj.weight, at.v_proj.weight], 0))
-        st = {"W": Wp, "S": Sc, "nq": at.q_proj.out_features, "nk": at.k_proj.out_features, "k": None, "v": None,
-              "t": tget(i, "qkv"), "wq": at.q_proj.weight.data, "wk": at.k_proj.weight.data, "wv": at.v_proj.weight.data}
-        def qf(x, st=st):
-            if dec(x):
-                y = ext.sparse_int4_gemv(x, st["W"], st["S"], st["t"]); nq, nk = st["nq"], st["nk"]
-                st["k"] = y[..., nq:nq + nk].contiguous(); st["v"] = y[..., nq + nk:].contiguous()
-                return y[..., :nq].contiguous()
-            return F.linear(x, st["wq"])
-        at.q_proj.forward = qf
-        at.k_proj.forward = (lambda x, st=st: st["k"] if dec(x) else F.linear(x, st["wk"]))
-        at.v_proj.forward = (lambda x, st=st: st["v"] if dec(x) else F.linear(x, st["wv"]))
+        install_qkv(at, quantize_int4, ext, tget(i, "qkv"), args.fused_decode and args.blockk == 64)
         single(at.o_proj, tget(i, "o"))
         if args.fused_decode:
             from mistral_decode import install_mlp
@@ -139,27 +135,67 @@ def generate(user_msg):
         return
     P = ids.shape[1]
     cache, token, slot, graph, next_token = graph_for_turn(P + args.maxtok)
-    cache.reset()
     ar = torch.arange(P, device=DEV)
-    nxt = model(ids, position_ids=ar.unsqueeze(0), cache_position=ar,
-                past_key_values=cache, use_cache=True).logits[:, -1].argmax(-1, keepdim=True)
+
+    def prefill():
+        cache.reset()
+        return model(ids, position_ids=ar.unsqueeze(0), cache_position=ar,
+                     past_key_values=cache, use_cache=True).logits[:, -1].argmax(-1, keepdim=True)
+
+    nxt = prefill()
     out, printed = [], 0
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for i in range(args.maxtok):
         tid = nxt.item()
-        if tid == tok.eos_token_id: break
-        out.append(tid)
-        txt = tok.decode(out)
-        sys.stdout.write(txt[printed:]); sys.stdout.flush(); printed = len(txt)
+        if tid == tok.eos_token_id:
+            break
+        # Let the GPU decode the next token while the CPU renders this one.
         token.copy_(nxt)
         slot.fill_(P + i)
         graph.replay()
         nxt = next_token
+        out.append(tid)
+        txt = tok.decode(out)
+        sys.stdout.write(txt[printed:]); sys.stdout.flush(); printed = len(txt)
     torch.cuda.synchronize()
     dt = time.perf_counter() - t0
     messages.append({"role": "assistant", "content": tok.decode(out, skip_special_tokens=True)})
     print(f"\nDecode speed: {len(out)/dt:.1f} tok/s ({len(out)} output tokens in {dt:.3f} s)", flush=True)
+    if (args.profile_replay or args.trace_replay) and out:
+        # Capture the terminal prediction as well, including EOS or the unused
+        # prediction after the output cap. Both paths perform len(out) replays.
+        expected = out + [nxt.item()]
+        history = torch.empty(len(expected), device=DEV, dtype=token.dtype)
+
+        def replay(first, steps):
+            current = first
+            for i in range(steps):
+                history[i].copy_(current.view(()))
+                token.copy_(current)
+                slot.fill_(P + i)
+                graph.replay()
+                current = next_token
+            history[steps].copy_(current.view(()))
+
+        first = prefill()
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        replay(first, len(out))
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - start
+        if history.tolist() != expected:
+            raise RuntimeError("Device-resident replay diverged from the streamed reply")
+        print(f"GPU-resident output: {len(out)/elapsed:.1f} tok/s "
+              f"({elapsed*1000/len(out):.3f} ms/step, all token IDs matched)", flush=True)
+        if args.trace_replay:
+            first = prefill()
+            torch.cuda.synchronize()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                     torch.profiler.ProfilerActivity.CUDA]) as profile:
+                replay(first, min(8, len(out)))
+                torch.cuda.synchronize()
+            profile.export_chrome_trace(args.trace_replay)
 
 if args.once:
     generate(sys.stdin.read().strip()); sys.exit(0)
