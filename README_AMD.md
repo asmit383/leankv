@@ -1,6 +1,6 @@
 # LeanKV on AMD Instinct MI350X
 
-On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
+On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. On the same graph and static cache, FP16 runs at **93.5 tokens/s** and unpruned int4 at **334.1**, so the like-for-like speedup is 3.57x and none of it comes from sparsity ([details](#comparing-sparsity-with-graphed-fp16)). Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
 
 ## What was timed
 
@@ -113,3 +113,70 @@ python chat.py --model mistralai/Mistral-7B-Instruct-v0.3 \
 Use `--once --maxtok 128` with a prompt on standard input to reproduce streaming timing. The measured prompt was “List 20 everyday uses of computers and explain each one in a full sentence.” Run comparisons sequentially on an idle GPU and retain output tokens alongside timings.
 
 Use the checked-in `thresholds_instruct40.json` to reproduce the follow-up. Add `--profile-replay` to chat to compare the streamed turn against GPU-resident outputs, or `--once --trace-replay trace.json` to also trace up to eight graph steps.
+
+## Comparing sparsity with graphed FP16
+
+Run the four-condition comparison from the kernel directory on one idle MI350X in the pinned environment.
+
+```bash
+set -o pipefail
+cd leankv/teal/kernels/cuda
+mkdir -p logs_amd
+PYTORCH_ROCM_ARCH=gfx950 python -u bench_sparsity_ablation.py | tee logs_amd/sparsity_ablation.jsonl
+```
+
+All four configurations use Mistral-7B-v0.3, FP16 activations, batch size one, SDPA, a 256-slot static cache, and graph replay. The dense baseline uses stock Transformers FP16 operators. The three int4 configurations use the same packed weights, single-pass projection, fused decode operators and block size of 64. Only their thresholds change. Comparing FP16 to unpruned int4 measures the combined effect of the int4 implementation and its operator fusions. Comparing unpruned int4 to 40% or 50% isolates the effect of masking on that implementation.
+
+Latency is the wall time for 128 autoregressive decode steps, synchronized at both ends, after graph warmup and prompt prefill. Each step selects its next token on-device. The two prompts and decode lengths are fixed across configurations. Generated continuations can differ. The harness rotates configuration order across eight repeats and records every trial along with the median in milliseconds per token and its reciprocal in tokens per second.
+
+Perplexity is teacher-forced through the single-token kernels themselves. All four runs use the same tokenized WikiText-2 raw validation split, split into disjoint windows of up to 256 tokens. Each window starts with an empty cache, and every token after the first is scored once. The output includes the number of scored targets, summed negative log-likelihood and perplexity. This protocol differs from the earlier full-sequence test-split evaluator. The validation split avoids reusing text available to the test-split calibration script. For a shorter exploratory run, `--windows 64` selects evenly spaced windows. The default covers the full split.
+
+### Result (3 December, 128 windows)
+
+Run with `--windows 128 --repeats 4`: 128 evenly spaced windows, 32,515 scored tokens out of the 292,995-token validation split, identical for all four configurations. Latency is the median of 8 trials per configuration (4 repeats × 2 prompts). The spread between minimum and maximum was under 0.03 ms in every configuration.
+
+| Configuration | ms/token | tok/s | vs FP16 | Perplexity | vs unpruned int4 |
+|---|---:|---:|---:|---:|---:|
+| FP16, graphed | 10.69 | 93.5 | 1.00x | 8.927 | |
+| Int4, no pruning | 2.99 | 334.1 | 3.57x | 9.869 | |
+| Int4, 40% target | 2.99 | 334.2 | 3.57x | 11.419 | +15.7% |
+| Int4, 50% target | 3.01 | 332.4 | 3.56x | 13.648 | +38.3% |
+
+With FP16 on the same graph and static cache, the int4 implementation and its fusions account for the full 3.57x. Activation sparsity adds nothing to speed on this kernel: 40% is within 0.02% of unpruned and 50% is 0.5% slower. It still costs quality: perplexity rises 15.7% at 40% and 38.3% at 50% over unpruned int4. Perplexities here are higher than the full-sequence table above because every 256-token window starts from an empty cache. An earlier full-split run of the same script gave the same latencies (93.8, 335.0, 332.9 and 332.7 tok/s) before it was stopped.
+
+## Making sparsity skip weight bytes
+
+The tiled kernel reads every packed weight and zeroes pruned activations afterwards, so sparsity only removes multiply-adds. Each 16-byte load covers 8 or 16 consecutive input rows, and a load could only be skipped if all of them were pruned. On 2,048 WikiText-2 validation tokens such groups are rare, and sorting channels offline by how often they are pruned (fitted on train text) does not cluster them, because which channels fall below the threshold changes from token to token:
+
+| 50% target | Activations pruned | All-pruned 16-row groups | After channel sorting |
+|---|---:|---:|---:|
+| QKV | 48.7% | 0.1% | 2.3% |
+| Attention output | 46.6% | 6.1% | 2.5% |
+| Gate/up | 48.8% | 0.1% | 0.1% |
+| Down | 49.5% | 0.1% | 0.1% |
+
+`sparse_int4_rowskip.cu` keeps the row-major `[K, N/2]` layout, so each input row is one contiguous 512-byte segment per 1,024-output tile. A workgroup first compacts the active rows of its input split with an ordered ballot, then streams only those rows. A pruned row costs no bytes. Split partials are summed with one floating-point atomic per output, followed by an FP16 conversion (and SiLU(gate)·up for gate/up). `bench_rowskip.py` times both kernels on the real weights of all 32 layers inside one graph (1.9 GB of gate/up, more than the Infinity Cache), with decode-position activations at tokens 40, 200 and 450 and the calibrated thresholds:
+
+| µs per layer | No pruning | 40% | 50% |
+|---|---:|---:|---:|
+| Gate/up, tiled | 25.6 | 25.3 | 25.3 |
+| Gate/up, row-skip, 128-row split | 36.8 | 28.0 | **25.1** |
+| Gate/up, row-skip, 256-row split | 39.3 | 31.4 | 27.7 |
+| Down, tiled | **17.4** | 17.3 | 17.5 |
+| Down, row-skip, 128-row split | 25.5 | 21.4 | 19.8 |
+| Down, row-skip, 256-row split | 31.7 | 25.1 | 23.5 |
+
+Row skipping does convert sparsity into time: at 50% the 128-row variant is 32% faster than itself unpruned on gate/up and 22% faster on down. Both kernels matched an FP32 reference to the same error (8.8e-4 gate/up, 2.7e-4 down). The prototype is still slower overall because its unpruned path streams at 1.6 TB/s on gate/up against 2.3 TB/s for the tiled kernel, and pays for the zero fill, atomics and a separate finishing kernel. It only ties the tiled kernel at 50% on gate/up. Sparsity becomes a net speedup once the row-skip path matches the tiled kernel's dense bandwidth: wider 16-byte loads per lane, more rows in flight per wave, and the finish step fused into the next operator.
+
+## Repository config sweep
+
+`scripts/sweep.py --config configs/mistral7b.yaml` applies TEAL through forward hooks on the stock Hugging Face model and times `generate`, prefill included. The hooks zero activations before a dense matmul, so this path measures masking overhead, not kernel savings. With Transformers 4.44.2 every TurboQuant configuration fails in `generate` (`TurboQuantCache` raises `IndexError: Layer 0 not in cache` from `_get_initial_cache_position`), so the 3 December run used the TEAL levels only, batch sizes 1 and 8, two timed runs each (`--num-runs 2`):
+
+| Hook-based TEAL | Batch 1 tok/s | Batch 8 tok/s |
+|---|---:|---:|
+| None | 53.8 | 445.4 |
+| 30% | 30.4 | 228.4 |
+| 40% | 30.1 | 228.1 |
+| 50% | 29.8 | 241.3 |
+
+Hook-based sparsity roughly halves throughput, which is the cost of the extra masking operations. Peak memory was 14.6 GB at batch 1 and 14.74 GB at batch 8 in every configuration.

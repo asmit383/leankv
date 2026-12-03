@@ -1,0 +1,203 @@
+"""Batch-one Mistral latency and teacher-forced perplexity on the same decode kernels."""
+import argparse
+import hashlib
+import json
+import math
+import statistics
+import time
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+MODEL = "mistralai/Mistral-7B-v0.3"
+MODES = ("fp16", "int4", "int4_40", "int4_50")
+PROMPTS = ("Explain memory-bound GPU kernels in detail:", "List the planets in order from the sun.")
+CAPACITY = 256
+STEPS = 128
+
+
+def emit(event, **fields):
+    print(json.dumps({"event": event, **fields}), flush=True)
+
+
+def thresholds(mode, layers):
+    if mode == "int4":
+        return {}
+    path = HERE / {"int4_40": "thresholds.json", "int4_50": "thresholds50.json"}[mode]
+    data = json.loads(path.read_text())
+    keys = {f"{layer}_{kind}" for layer in range(layers) for kind in ("qkv", "o", "gateup", "down")}
+    if data.keys() != keys or any(not math.isfinite(v) or v < 0 for v in data.values()):
+        raise ValueError(f"Invalid calibration in {path}")
+    emit("thresholds", mode=mode, file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    return data
+
+
+def window_starts(length, limit):
+    starts = list(range(0, length - 1, CAPACITY))
+    if limit == 1:
+        return starts[:1]
+    if limit == 0 or limit >= len(starts):
+        return starts
+    return [starts[i * (len(starts) - 1) // (limit - 1)] for i in range(limit)]
+
+
+class Decode:
+    def __init__(self, model):
+        from transformers import StaticCache
+        self.model = model
+        self.cache = StaticCache(config=model.config, max_batch_size=1, max_cache_len=CAPACITY,
+                                 device=model.device, dtype=torch.float16)
+        self.pos = torch.zeros(1, device=model.device, dtype=torch.long)
+        self.token = torch.ones((1, 1), device=model.device, dtype=torch.long)
+
+    def logits(self, ids, positions):
+        return self.model(ids, position_ids=positions.view(1, -1), cache_position=positions,
+                          past_key_values=self.cache, use_cache=True).logits[:, -1]
+
+    def capture(self, operation):
+        self.cache.reset()
+        self.pos.zero_()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                operation()
+        torch.cuda.current_stream().wait_stream(stream)
+        self.pos.zero_()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            operation()
+        return graph
+
+    def greedy(self):
+        self.token.copy_(self.logits(self.token, self.pos).argmax(-1, keepdim=True))
+        self.pos.add_(1)
+
+    def prefill(self, prompt):
+        self.cache.reset()
+        positions = torch.arange(prompt.shape[1], device=prompt.device)
+        self.token.copy_(self.logits(prompt, positions).argmax(-1, keepdim=True))
+        self.pos.fill_(prompt.shape[1])
+
+    def check(self, graph, prompt):
+        def trajectory(step):
+            self.prefill(prompt)
+            ids = []
+            for _ in range(8):
+                step()
+                ids.append(self.token.item())
+            return ids
+        if trajectory(self.greedy) != trajectory(graph.replay):
+            raise RuntimeError("Captured greedy decode diverged from eager static-cache decode")
+
+    def time_decode(self, graph, prompt):
+        self.prefill(prompt)
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(STEPS):
+            graph.replay()
+        torch.cuda.synchronize()
+        return (time.perf_counter() - start) * 1000 / STEPS
+
+    def perplexity(self, ids, starts, mode):
+        block = torch.zeros(CAPACITY, device=self.token.device, dtype=torch.long)
+        losses = torch.zeros(CAPACITY, device=block.device)
+
+        def score():
+            source = block.index_select(0, self.pos).view(1, 1)
+            logits = self.logits(source, self.pos).float()
+            label = block.index_select(0, self.pos + 1)
+            loss = logits.logsumexp(-1) - logits.gather(1, label.view(1, 1)).flatten()
+            losses.index_copy_(0, self.pos, loss)
+            self.pos.add_(1)
+
+        graph = self.capture(score)
+        total_nll = 0.
+        n = 0
+        for index, start in enumerate(starts):
+            window = ids[start:start + CAPACITY]
+            size = len(window) - 1
+            block[:len(window)].copy_(window)
+            if index == 0:
+                self.cache.reset()
+                self.pos.zero_()
+                check_n = min(8, size)
+                for _ in range(check_n):
+                    score()
+                reference = losses[:check_n].clone()
+            self.cache.reset()
+            self.pos.zero_()
+            for _ in range(size):
+                graph.replay()
+            if index == 0:
+                torch.testing.assert_close(losses[:check_n], reference, rtol=1e-5, atol=1e-5)
+            total_nll += losses[:size].double().sum().item()
+            n += size
+            if (index + 1) % 100 == 0:
+                emit("quality_progress", mode=mode, windows=index + 1, targets=n)
+        emit("quality", mode=mode, windows=len(starts), targets=n, nll=total_nll, ppl=math.exp(total_nll/n))
+
+
+@torch.inference_mode()
+def main():
+    from datasets import load_dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer, __version__ as transformers_version
+    from ext_build import load_ext
+    from mistral_decode import install_decode_ops
+    from mistral_int4 import install_int4
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows", type=int, default=0, help="evenly spaced validation windows (0 = full split)")
+    parser.add_argument("--repeats", type=int, default=8)
+    args = parser.parse_args()
+    if args.windows < 0 or args.repeats < 1:
+        parser.error("windows must be nonnegative and repeats must be positive")
+    gpu = torch.cuda.get_device_properties(0)
+    if not torch.version.hip or "gfx950" not in gpu.gcnArchName:
+        raise RuntimeError("The MI350X comparison requires a gfx950 ROCm device")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    dataset = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
+    ids = tokenizer("\n\n".join(dataset["text"]), return_tensors="pt").input_ids.flatten()
+    starts = window_starts(len(ids), args.windows)
+    prompts = [tokenizer(p, return_tensors="pt").input_ids.cuda() for p in PROMPTS]
+    assert all(p.shape[1] + STEPS <= CAPACITY for p in prompts)
+    emit("settings", model=MODEL, gpu=gpu.name, torch=torch.__version__, rocm=torch.version.hip,
+         transformers=transformers_version, capacity=CAPACITY, steps=STEPS, prompts=PROMPTS,
+         repeats=args.repeats, split="validation", corpus_tokens=len(ids), windows=len(starts),
+         token_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
+    ext = load_ext("sparse_int4_ext_wave64_direct", 64)
+    runs = {}
+    for mode in MODES:
+        model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.float16,
+                                                     attn_implementation="sdpa").to("cuda").eval()
+        if mode != "fp16":
+            data = thresholds(mode, model.config.num_hidden_layers)
+            install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True)
+            install_decode_ops(model, CAPACITY)
+        decode = Decode(model)
+        graph = decode.capture(decode.greedy)
+        for prompt in prompts:
+            decode.check(graph, prompt)
+            decode.time_decode(graph, prompt)
+        runs[mode] = decode, graph
+        emit("ready", mode=mode, model_revision=model.config._commit_hash)
+    samples = {mode: [] for mode in MODES}
+    for repeat in range(args.repeats):
+        for i, prompt in enumerate(prompts):
+            for j in range(len(MODES)):
+                mode = MODES[(repeat + i + j) % len(MODES)]
+                decode, graph = runs[mode]
+                latency = decode.time_decode(graph, prompt)
+                samples[mode].append(latency)
+                emit("trial", mode=mode, prompt=i, repeat=repeat, ms_per_token=latency)
+    for mode, times in samples.items():
+        median = statistics.median(times)
+        emit("latency", mode=mode, median_ms=median, tok_s=1000/median,
+             minimum_ms=min(times), maximum_ms=max(times))
+    for mode, (decode, _) in runs.items():
+        decode.perplexity(ids, starts, mode)
+
+
+if __name__ == "__main__":
+    main()

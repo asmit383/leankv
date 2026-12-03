@@ -7,12 +7,12 @@ tuning made decode launch/overhead-bound (not weight-bound), graphs should pay o
 import warnings, os, logging, time
 warnings.filterwarnings("ignore")
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-import argparse, torch, torch.nn.functional as F
+import argparse, torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
 import transformers; transformers.logging.set_verbosity_error()
 logging.getLogger("transformers").setLevel(logging.ERROR)
-from ext_build import load_ext, prepare_weights
-from mistral_qkv import install_qkv
+from ext_build import load_ext
+from mistral_int4 import install_int4
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-v0.3")
@@ -25,7 +25,7 @@ ap.add_argument("--prompt", default="Explain memory-bound GPU kernels in detail:
 ap.add_argument("--profile-decode", action="store_true", help="profile one eager static-cache decode step after timing graph replay")
 ap.add_argument("--fused-decode", action="store_true", help="fuse Mistral RoPE and cache writes on ROCm, plus RMSNorm on MI350X")
 args = ap.parse_args()
-DEV, GS = "cuda", 128
+DEV = "cuda"
 import json
 TH = json.load(open(args.thresholds)) if args.thresholds else {}
 def tget(i, kind): return TH.get(f"{i}_{kind}", args.thr)
@@ -34,46 +34,7 @@ ext = load_ext(args.ext, args.blockk)
 tok = AutoTokenizer.from_pretrained(args.model)
 model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(DEV).eval()
 thr = args.thr
-def dec(x): return x.shape[0] == 1 and x.shape[1] == 1
-
-@torch.no_grad()
-def quantize_int4(W):
-    out, inn = W.shape
-    Wg = W.float().reshape(out, inn // GS, GS)
-    scale = (Wg.abs().amax(2, keepdim=True) / 7).clamp_min(1e-8)
-    q = (Wg / scale).round().clamp(-8, 7).reshape(out, inn)
-    u = (q + 8).to(torch.uint8).t().contiguous()
-    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
-    return prepare_weights(ext, packed.to(DEV)), scale.squeeze(2).t().contiguous().half().to(DEV)
-
-@torch.no_grad()
-def install_single(mod, tv):
-    Wp, Sc = quantize_int4(mod.weight); w = mod.weight.data
-    mod.forward = lambda x, Wp=Wp, Sc=Sc, w=w, tv=tv: ext.sparse_int4_gemv(x, Wp, Sc, tv) if dec(x) else F.linear(x, w)
-
-@torch.no_grad()
-def install_fused(model):
-    for i, layer in enumerate(model.model.layers):
-        at, mlp = layer.self_attn, layer.mlp
-        install_qkv(at, quantize_int4, ext, tget(i, "qkv"), args.fused_decode and args.blockk == 64)
-        install_single(at.o_proj, tget(i, "o"))
-        if args.fused_decode:
-            from mistral_decode import install_mlp
-            if install_mlp(mlp, quantize_int4, ext, tget(i, "gateup"), tget(i, "down")):
-                continue
-        Wp2, Sc2 = quantize_int4(torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], 0))
-        gt = {"W": Wp2, "S": Sc2, "ng": mlp.gate_proj.out_features, "u": None,
-              "t": tget(i, "gateup"), "wg": mlp.gate_proj.weight.data, "wu": mlp.up_proj.weight.data}
-        def gate_fwd(x, gt=gt):
-            if dec(x):
-                y = ext.sparse_int4_gemv(x, gt["W"], gt["S"], gt["t"]); ng = gt["ng"]
-                gt["u"] = y[..., ng:].contiguous(); return y[..., :ng].contiguous()
-            return F.linear(x, gt["wg"])
-        mlp.gate_proj.forward = gate_fwd
-        mlp.up_proj.forward = (lambda x, gt=gt: gt["u"] if dec(x) else F.linear(x, gt["wu"]))
-        install_single(mlp.down_proj, tget(i, "down"))
-
-install_fused(model)
+install_int4(model, ext, tget, args.blockk, args.fused_decode)
 cfg = model.config
 prompt_ids = tok(args.prompt, return_tensors="pt").input_ids.to(DEV)
 P = prompt_ids.shape[1]; MAXLEN = P + args.ntok + 8
