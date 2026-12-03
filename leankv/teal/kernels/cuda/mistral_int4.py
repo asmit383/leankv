@@ -7,21 +7,23 @@ from mistral_qkv import install_qkv
 
 
 @torch.no_grad()
-def install_int4(model, ext, tget, blockk, fused_decode):
+def install_int4(model, ext, tget, blockk, fused_decode, mlp_ext=None):
+    """`mlp_ext` (fused decode only) runs gate/up and down on a different extension,
+    e.g. the row-skipping kernel, with weights prepared for that extension."""
     device = model.device
     group_size = 128
 
     def dec(x): return x.shape[0] == 1 and x.shape[1] == 1
 
     @torch.no_grad()
-    def quantize_int4(W):
+    def quantize_int4(W, target=ext):
         out, inn = W.shape
         Wg = W.float().reshape(out, inn // group_size, group_size)
         scale = (Wg.abs().amax(2, keepdim=True) / 7).clamp_min(1e-8)
         q = (Wg / scale).round().clamp(-8, 7).reshape(out, inn)
         u = (q + 8).to(torch.uint8).t().contiguous()
         packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
-        return prepare_weights(ext, packed.to(device)), scale.squeeze(2).t().contiguous().half().to(device)
+        return prepare_weights(target, packed.to(device)), scale.squeeze(2).t().contiguous().half().to(device)
 
     @torch.no_grad()
     def install_single(mod, tv):
@@ -34,7 +36,8 @@ def install_int4(model, ext, tget, blockk, fused_decode):
         install_single(at.o_proj, tget(i, "o"))
         if fused_decode:
             from mistral_decode import install_mlp
-            if install_mlp(mlp, quantize_int4, ext, tget(i, "gateup"), tget(i, "down")):
+            mx = mlp_ext or ext
+            if install_mlp(mlp, lambda W, mx=mx: quantize_int4(W, mx), mx, tget(i, "gateup"), tget(i, "down")):
                 continue
         Wp2, Sc2 = quantize_int4(torch.cat([mlp.gate_proj.weight, mlp.up_proj.weight], 0))
         gt = {"W": Wp2, "S": Sc2, "ng": mlp.gate_proj.out_features, "u": None,

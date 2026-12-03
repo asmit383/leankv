@@ -155,7 +155,7 @@ The tiled kernel reads every packed weight and zeroes pruned activations afterwa
 | Gate/up | 48.8% | 0.1% | 0.1% |
 | Down | 49.5% | 0.1% | 0.1% |
 
-`sparse_int4_rowskip.cu` keeps the row-major `[K, N/2]` layout, so each input row is one contiguous 512-byte segment per 1,024-output tile. A workgroup first compacts the active rows of its input split with an ordered ballot, then streams only those rows. A pruned row costs no bytes. Split partials are summed with one floating-point atomic per output, followed by an FP16 conversion (and SiLU(gate)·up for gate/up). `bench_rowskip.py` times both kernels on the real weights of all 32 layers inside one graph (1.9 GB of gate/up, more than the Infinity Cache), with decode-position activations at tokens 40, 200 and 450 and the calibrated thresholds:
+The first row-skip prototype (commit `51f6537`) kept the row-major `[K, N/2]` layout, so each input row is one contiguous 512-byte segment per 1,024-output tile. A workgroup first compacts the active rows of its input split with an ordered ballot, then streams only those rows. A pruned row costs no bytes. Split partials were summed with one floating-point atomic per output, followed by a separate FP16 conversion kernel (and SiLU(gate)·up for gate/up). `bench_rowskip.py` times the kernels on the real weights of all 32 layers inside one graph (1.9 GB of gate/up, more than the Infinity Cache), with decode-position activations at tokens 40, 200 and 450 and the calibrated thresholds:
 
 | µs per layer | No pruning | 40% | 50% |
 |---|---:|---:|---:|
@@ -167,6 +167,33 @@ The tiled kernel reads every packed weight and zeroes pruned activations afterwa
 | Down, row-skip, 256-row split | 31.7 | 25.1 | 23.5 |
 
 Row skipping does convert sparsity into time: at 50% the 128-row variant is 32% faster than itself unpruned on gate/up and 22% faster on down. Both kernels matched an FP32 reference to the same error (8.8e-4 gate/up, 2.7e-4 down). The prototype is still slower overall because its unpruned path streams at 1.6 TB/s on gate/up against 2.3 TB/s for the tiled kernel, and pays for the zero fill, atomics and a separate finishing kernel. It only ties the tiled kernel at 50% on gate/up. Sparsity becomes a net speedup once the row-skip path matches the tiled kernel's dense bandwidth: wider 16-byte loads per lane, more rows in flight per wave, and the finish step fused into the next operator.
+
+### Second version: one launch, wider loads
+
+`sparse_int4_rowskip.cu` now addresses each overhead the first prototype measured:
+
+| First prototype | Second version |
+|---|---|
+| Three launches per projection: zero fill, row-skip, finish | One launch. Each split writes its fp32 partial to a persistent scratch row; the last split to arrive for a tile (atomic ticket) sums the partials in split order, applies the FP16 epilogue and resets the ticket. Results are deterministic and CUDA-graph safe |
+| 8-byte loads, 512-byte row segments, one row per wave per step | 16-byte loads, 64- or 128-byte row segments (4 or 8 lanes per row), 16 or 8 rows per wave per step, four steps in flight |
+| ~1,000 floating-point atomics per workgroup | One ticket atomic per workgroup |
+| Offset subtracted from every weight | Two masks unpack eight nibbles into bytes, each byte converts to float in one instruction, and the −8 offset is applied once per scale group as `scale · (Σ a·q − 8·Σ a)` |
+| Separate SiLU(gate)·up and residual kernels | Same epilogues as the tiled kernel, in the finishing workgroup, so it drops into `install_mlp` unchanged |
+
+`test_rowskip.py` checks it against an FP32 reference on the Mistral MLP shapes: both tile widths, automatic and explicit splits, plain, residual and SiLU-gate epilogues, thresholds from none to everything pruned, three repeated calls (bitwise identical, so the tickets reset) and graph replay with new inputs. All 75 cases passed the 3e-3 relative-error bound on CUDA (RTX 4090, PyTorch 2.12); reported errors ranged from 2.6e-4 to 1.1e-3. MI350X timing is pending: no MI350X was available on Runcrate when it was finished.
+
+To time it against the tiled kernel and in the full model:
+
+```bash
+cd leankv/teal/kernels/cuda
+export PYTORCH_ROCM_ARCH=gfx950
+python test_rowskip.py
+python bench_rowskip.py --variants 64:0 128:0
+python -u bench_sparsity_ablation.py --windows 128 --repeats 4 \
+  --modes int4 int4_40 int4_50 rowskip rowskip_40 rowskip_50 | tee logs_amd/rowskip_ablation.jsonl
+```
+
+The `rowskip*` modes run gate/up and down on the row-skip kernel and everything else on the tiled kernel, with the same thresholds, so perplexity should match the tiled modes and only latency should move.
 
 ## Repository config sweep
 

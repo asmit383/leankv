@@ -11,7 +11,16 @@ import torch
 
 HERE = Path(__file__).resolve().parent
 MODEL = "mistralai/Mistral-7B-v0.3"
-MODES = ("fp16", "int4", "int4_40", "int4_50")
+# mode -> (MLP kernel, threshold file); None kernel = stock FP16
+MODES = {
+    "fp16": (None, None),
+    "int4": ("tiled", None),
+    "int4_40": ("tiled", "thresholds.json"),
+    "int4_50": ("tiled", "thresholds50.json"),
+    "rowskip": ("rowskip", None),
+    "rowskip_40": ("rowskip", "thresholds.json"),
+    "rowskip_50": ("rowskip", "thresholds50.json"),
+}
 PROMPTS = ("Explain memory-bound GPU kernels in detail:", "List the planets in order from the sun.")
 CAPACITY = 256
 STEPS = 128
@@ -22,9 +31,10 @@ def emit(event, **fields):
 
 
 def thresholds(mode, layers):
-    if mode == "int4":
+    name = MODES[mode][1]
+    if name is None:
         return {}
-    path = HERE / {"int4_40": "thresholds.json", "int4_50": "thresholds50.json"}[mode]
+    path = HERE / name
     data = json.loads(path.read_text())
     keys = {f"{layer}_{kind}" for layer in range(layers) for kind in ("qkv", "o", "gateup", "down")}
     if data.keys() != keys or any(not math.isfinite(v) or v < 0 for v in data.values()):
@@ -150,6 +160,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--windows", type=int, default=0, help="evenly spaced validation windows (0 = full split)")
     parser.add_argument("--repeats", type=int, default=8)
+    parser.add_argument("--modes", nargs="+", choices=list(MODES), default=["fp16", "int4", "int4_40", "int4_50"],
+                        help="rowskip* modes run gate/up and down on sparse_int4_rowskip.cu")
     args = parser.parse_args()
     if args.windows < 0 or args.repeats < 1:
         parser.error("windows must be nonnegative and repeats must be positive")
@@ -164,16 +176,18 @@ def main():
     assert all(p.shape[1] + STEPS <= CAPACITY for p in prompts)
     emit("settings", model=MODEL, gpu=gpu.name, torch=torch.__version__, rocm=torch.version.hip,
          transformers=transformers_version, capacity=CAPACITY, steps=STEPS, prompts=PROMPTS,
-         repeats=args.repeats, split="validation", corpus_tokens=len(ids), windows=len(starts),
+         repeats=args.repeats, modes=args.modes, split="validation", corpus_tokens=len(ids), windows=len(starts),
          token_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
     ext = load_ext("sparse_int4_ext_wave64_direct", 64)
+    rowskip = load_ext("sparse_int4_rowskip") if any(MODES[m][0] == "rowskip" for m in args.modes) else None
     runs = {}
-    for mode in MODES:
+    for mode in args.modes:
         model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.float16,
                                                      attn_implementation="sdpa").to("cuda").eval()
         if mode != "fp16":
             data = thresholds(mode, model.config.num_hidden_layers)
-            install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True)
+            install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True,
+                         mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None)
             install_decode_ops(model, CAPACITY)
         decode = Decode(model)
         graph = decode.capture(decode.greedy)
@@ -182,11 +196,11 @@ def main():
             decode.time_decode(graph, prompt)
         runs[mode] = decode, graph
         emit("ready", mode=mode, model_revision=model.config._commit_hash)
-    samples = {mode: [] for mode in MODES}
+    samples = {mode: [] for mode in args.modes}
     for repeat in range(args.repeats):
         for i, prompt in enumerate(prompts):
-            for j in range(len(MODES)):
-                mode = MODES[(repeat + i + j) % len(MODES)]
+            for j in range(len(args.modes)):
+                mode = args.modes[(repeat + i + j) % len(args.modes)]
                 decode, graph = runs[mode]
                 latency = decode.time_decode(graph, prompt)
                 samples[mode].append(latency)
