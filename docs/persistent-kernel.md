@@ -1,0 +1,46 @@
+# One launch for all 32 layers: the persistent decoder kernel
+
+Status: **correct, not yet faster.** 75.7 µs per layer against 56.6 µs for the five-kernel path, so it is not wired into decode. Code: [`decode_layer.cu`](../leankv/teal/kernels/cuda/decode_layer.cu), test and timing: [`test_decode_layer.py`](../leankv/teal/kernels/cuda/test_decode_layer.py).
+
+## Why
+
+At 550.7 tokens/s a token is 164 kernels and 1.82 ms of kernel time. The projections take 84% of it and average 2.3 TB/s, while a long stream on the same GPU reads at 5.3 TB/s. The gap is per-kernel ramp-up and tail: every launch costs about 4.5 µs beyond the bytes it moves, and five launches per layer is 160 per token. A kernel that never ends can load the next phase's weights while the current phase finishes, so HBM never goes idle.
+
+## Design
+
+256 workgroups (one per compute unit) of seven one-wave slots loop over the layers. Each layer runs five phases separated by grid barriers:
+
+| Phase | Work | Items |
+|---|---|---:|
+| P1 | input RMSNorm, QKV (W4A8), RoPE, new K/V row into the cache | 768 tiles |
+| P2 | single-token attention, one workgroup per head | 32 heads |
+| P3 | o_proj plus residual | 512 tiles |
+| P4 | post-attention RMSNorm, gate/up, SiLU(gate)·up | 1,792 tiles |
+| P5 | down, 7 parts per output tile; the last part to finish adds the parts in order plus the residual | 3,584 items |
+
+- **Barrier:** per-workgroup arrival words, one polling workgroup raises a flag. 1.52 µs measured, against 1.72 µs for an empty kernel in a graph.
+- **Cross-XCD data:** MI350X's eight L2 caches are not coherent with each other, so everything one phase writes and another reads goes through buffer loads and stores with `sc0 sc1` set. No device-scope fences are needed.
+- **Prefetch:** each slot issues the next phase's weight loads after arriving at a barrier and before waiting at it. The next layer's QKV weights go straight into shared memory with `buffer_load_lds`.
+
+## Measured (MI350X, 32 layers in one graph)
+
+| Version | µs per layer | Scratch (spill) per lane |
+|---|---:|---:|
+| Five kernels per layer (production) | **56.6** | — |
+| First single launch | 103.9 | 872 B |
+| Lane index made opaque per layer: the compiler had hoisted every offset of every phase out of the layer loop | 98.6 | 644 B |
+| Buffer loads instead of flat loads; next layer's QKV weights prefetched into shared memory | 92.6 | 488 B |
+| Thread indices recomputed per layer and per phase; RMSNorm weights in shared memory | 79.1 | 296 B |
+| No gate/up prefetch during attention | **75.7** | 52 B |
+
+Correctness: one layer matches the five-kernel path (output relative error 2.4e-5, new K/V rows exact, other cache rows untouched). 32 layers in one launch equal 32 one-layer launches bit for bit. Still open: 32 chained layers differ from the five-kernel chain (relative error 6.5e-2); since the single launch equals 32 separate launches, the difference is not a race inside the launch.
+
+## Why it is slower
+
+Prefetching a phase into registers fills all 256 VGPRs and the compiler spills. The likely cost, read from the ISA rather than a profiler: a spill reload waits behind every weight load issued before it, because vector loads return in order, so the prefetch delays the very instruction that needs it.
+
+## Next
+
+- Stage prefetched weights in a 48–64 KB shared-memory ring per compute unit with `buffer_load_lds`, the way Hazy Research's Llama-1B megakernel pages shared memory, so registers hold one split at a time. Covering a 1.5 µs barrier at 5.3 TB/s needs about 31 KB in flight per compute unit.
+- Replace grid barriers with values tagged by step, as SGLang's AMD monokernels do, so a consumer waits only for the inputs it reads.
+- Find the 6.5e-2 mismatch of the 32-layer chain.

@@ -49,7 +49,7 @@ registers (never written back as fp16). Symmetric, group-wise (G=128), 2 nibbles
 
 ## End-to-end measurements
 
-The L4 and MI350X reports cover decode throughput, calibration, WikiText-2 perplexity and reference comparisons. [L4 results](../../../../README.md) · [MI350X experiments and setup](../../../../README_AMD.md)
+The L4 and MI350X reports cover decode throughput, calibration, WikiText-2 perplexity and reference comparisons. [L4 results](../../../../docs/nvidia-l4.md) · [MI350X experiments and setup](../../../../docs/mi350x.md)
 
 ## Build
 

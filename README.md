@@ -1,164 +1,62 @@
-# LeanKV — hand-written CUDA kernels for batch-1 LLM decode
+# LeanKV
 
-Batch-1 decode is **memory-bandwidth bound**: each projection is a matrix–vector
-product where the GPU spends all its time moving the weight matrix through HBM.
-This repo takes that kernel from **Triton** down to **raw CUDA** (one level lower),
-then adds **int4 weights** — the byte-reduction lever a plain fp16 kernel can't reach.
+**Hand-written HIP kernels for batch-1 LLM decode on AMD Instinct.**
 
-**AMD MI350X:** Mistral-7B base reached **299–306 tokens/s** at batch size one and 50% calibrated activation sparsity. WikiText-2 perplexity was **6.545**, versus **5.051** for dense FP16. [AMD benchmarks, experiments and setup](README_AMD.md)
+Mistral-7B on one MI350X, one user, greedy decode: **550.7 tokens/s**. int4 weights, int8 activations, no speculative decoding, and graph decode token-identical to eager decode.
 
-The kernel comparison below was measured on **NVIDIA L4** (300 GB/s HBM), shape 14336×4096, 40% activation sparsity.
-
-## The comparison
-
-| kernel | level | time/call | bandwidth | vs Triton | correct? |
-|---|---|---:|---:|---:|:--:|
-| **Triton fp16** (starting point) | Triton DSL | 0.275 ms | 85% | 1.0× | ✓ |
-| **CUDA fp16** (hand-written) | raw CUDA | 0.280 ms | 84% | ties | ✓ (1e-5) |
-| **CUDA int4** (fused sparse+quant) | raw CUDA | **0.087 ms** | 70% | **~3.2×** | ✓ (1e-5) |
-
-- **fp16: raw CUDA ties Triton.** Both saturate the same HBM wall — the point was to
-  reach it by hand, and it does (85%→84%, matching output to 1e-5).
-- **int4: raw CUDA beats Triton ~3.2×.** 4× fewer weight bytes → ~3.2× faster at
-  batch-1. This is the lever Triton-fp16 has no way to pull.
-
-## Why go below Triton
-
-Triton can't be beaten at fp16 (both hit HBM). It *can* do int4 — but the fast
-int4 unpack (`LOP3` bit-trick), custom bit-packing, and fusing dequant with the
-sparsity skip need instruction-level control Triton won't emit. The state-of-the-art
-int4 kernel (Marlin) is hand-written CUDA for exactly this reason.
-
-## The fused sparse-int4 kernel, in one line
-
-```
-y[n] = Σ_k ( |x[k]| > t ?  x[k] · dequant_int4(Wq[k,n])  : 0 )
-```
-
-Two wins in one pass, in registers:
-- **Sparsity** — skip whole weight rows for zeroed activations
-- **int4** — weights stay packed in HBM (0.5 B vs fp16's 2 B), unpacked in registers,
-  never written back as fp16
-
-## End-to-end on Mistral-7B (batch-1 decode tok/s, L4)
-
-The optimization ladder — each step measured, dense fp16 = 16.7 tok/s baseline:
-
-| step | tok/s | vs dense |
+| Mistral-7B-v0.3, 1× MI350X, batch 1 | tokens/s | vs FP16 |
 |---|---:|---:|
-| PyTorch dense fp16 | 16.7 | 1.0× |
-| Triton fp16 sparse (leankv original) | 22.2 | 1.31× |
-| int4, unfused | 17.8 | 1.07× |
-| + fuse QKV & gate/up into one kernel each | 27.1 | 1.62× |
-| + tune split-K (BLOCK_K 512→128) | ~37 | ~2.2× |
-| + CUDA graph (int4 weights, no sparsity) | **45.3** | **2.71×** |
-| + calibrated 40% activation sparsity | **64.2** | **3.84×** |
-| + 50% sparsity | 69.8 | 4.18× |
+| PyTorch FP16, HIP graph and static cache | 93.5 | 1.0× |
+| int4 projections, fused decode operators | 334.1 | 3.6× |
+| + single-token attention, RMSNorm inside the projections | 415.8 | 4.4× |
+| + W4A8, wave-reduced tiles, 1024-thread attention | **550.7** | **5.9×** |
 
-Levers by impact: **fusion** (project'ns that share an input → one concatenated int4
-GEMV) > **split-K tuning** (more blocks fill the GPU) > **CUDA graph**. The graph
-helps *only* once fusion+tuning made decode launch-bound rather than weight-bound —
-it was ~1.02× when weight-bound. CUDA-graph gotcha: custom kernels must launch on
-`at::cuda::getCurrentCUDAStream()` or capture records an empty graph (fast garbage).
+Same harness for every row: 128 greedy decode steps replayed in a HIP graph after prefill, median of repeated trials, and a check that graph decode produces the same tokens as eager static-cache decode. int4 weights cost about 4% perplexity against FP16 (WikiText-2, 5.263 against 5.051). The kernel work since costs almost nothing: 16-window perplexity is 10.617 against 10.613 for the first int4 path.
 
-> **Scope (honest):** this is a **HuggingFace `transformers` extension**, not a
-> standalone inference engine. The kernels are wired in by monkeypatching each
-> `Linear.forward` and running through `model.generate` / `StaticCache`. That framework
-> overhead is *why* decode sits at ~half the L4 memory ceiling (~62 of ~110 tok/s) — the
-> kernel itself is faster than the harness lets it show. A lean stack (no Python in the
-> hot loop, fused attention) would close the gap; the real multiplier past that is
-> hardware — the same kernel on an H200 (4.8 TB/s) would run ~10× faster.
+## How
 
-## Quality (WikiText-2 perplexity) — the honest trade
+Batch-1 decode is a stream of matrix-vector products, so speed is bytes moved per token. A token reads 3.87 GB: 3.49 GB of packed int4 weights, 0.11 GB of group scales and a 0.27 GB FP16 vocabulary head.
 
-Measured on both the base and Instruct 7B (same architecture → identical speed):
+- **W4A8 projections.** Weights are int4 with an FP16 scale per 128 inputs. Activations are quantized to int8 per 64-row split on the fly, and `v_dot4_i32_i8` consumes eight weights per instruction. FP16 dequantization could not hide under the loads (a 1.88 GB stream fell from 5.3 to 4.4 TB/s); W4A8 arithmetic does (375 µs against 361 µs for loads alone).
+- **Everything fused into the projections.** RMSNorm and RoPE plus the KV-cache write go into QKV. RMSNorm and SiLU(gate)·up go into gate/up, and the residual adds go into o_proj and down. Argmax and the position advance share one kernel. A token is 164 kernels, all in one HIP graph.
+- **Wave-reduced tiles.** Two waves per output tile (seven for down) hold all their loads in flight and reduce with lane shuffles instead of a shared-memory barrier.
+- **Single-token attention.** One 1024-thread workgroup per head over the static cache, 7.5 µs per layer at 200 positions.
+- **Same tokens in graph and eager.** Fused RMSNorm and RoPE keep PyTorch's rounding order, and every benchmark run checks graph decode against eager static-cache decode token by token.
 
-| config | Mistral-7B base | Mistral-7B-**Instruct** | decode tok/s |
-|---|---:|---:|---:|
-| fp16 baseline | 5.05 | 5.22 | 16.7 |
-| **int4 weights** | 5.26 (+4%) | 5.40 (+3.5%) | **45** |
-| int4 + 40% sparsity | 5.92 (+17%) | **5.65 (+8%)** | **62** |
+## Where a token goes
 
-- **int4 weights are nearly lossless (~+4%)** for a 2.7× speedup — the clean operating point.
-- **40% activation sparsity** pushes to ~62 tok/s; on the **Instruct** model it costs only
-  **+8% perplexity** (it tolerates sparsity far better than the base's +17%), with coherent,
-  **instruction-following** output. Sparsity is the opt-in speed/quality knob.
-- `chat.py` runs **Mistral-7B-Instruct-v0.3** at this config — a real streaming chatbot at
-  ~62 tok/s decode. A *greedy* threshold-allocation experiment (`calibrate_greedy.py`)
-  **failed** (over-pruned sensitive projections, +115% ppl) — kept as an honest negative.
+| Per layer | µs | Effective bandwidth |
+|---|---:|---:|
+| QKV + RMSNorm + RoPE | 8.9 | 1.5 TB/s |
+| Attention, 200 positions | 7.5 | |
+| o_proj + residual | 6.6 | 1.3 TB/s |
+| gate/up + RMSNorm + SiLU | 19.4 | 3.1 TB/s |
+| down + residual | 12.4 | 2.4 TB/s |
 
-Try it: `python3 chat.py --thresholds thresholds.json` streams generation live at the
-fast-path speed.
+The FP16 head takes 66 µs per token (4.0 TB/s) and argmax 11 µs. The long kernels stream fast. The short ones lose most of their time to ramp-up and tail, and a whole token averages 2.1 TB/s against the 5.3 TB/s a long stream reaches on this GPU. Closing that gap is the road to 1,000 tokens/s: one persistent launch for all 32 layers that loads the next phase's weights while the current one finishes. It is built and correct, but not yet faster ([writeup](docs/persistent-kernel.md)).
 
-## In-model correctness
-
-The kernel drives **all 154 projections** of a real model during decode, vs an fp32
-ground-truth forward: cosine **0.99994** (PyTorch dense is 0.99996), argmax token
-matches, generated text identical. It tracks ground truth as tightly as PyTorch's
-own dense path.
-
-## Where the kernels live
-
-```
-leankv/teal/kernels/
-├── sparse_gemv.py               # original Triton kernel (the starting point)
-└── cuda/                        # this work — see cuda/README.md for details
-    ├── sparse_gemv.cu           # fp16 kernel + bandwidth benchmark (ties Triton, 85%)
-    ├── sparse_int4_gemv.cu      # fused sparse-int4 kernel + correctness (3.2× kernel)
-    ├── sparse_int4_gemv_lop3.cu # LOP3 half2 int4→fp16 unpack (naive vs LOP3)
-    ├── sparse_int4_ext_gs.cu    # graph-safe fused-int4 ext (tunable split-K)
-    ├── bench_int4_fused.py       # fused QKV + gate/up decode benchmark
-    ├── bench_int4_fused_graph.py # fused + CUDA graph + calibrated thresholds
-    ├── calibrate_simple.py       # per-layer activation-sparsity thresholds
-    ├── ppl.py                    # WikiText-2 perplexity (fp16 / int4 / int4+sparse)
-    ├── chat.py                   # streaming chat on the fast path (feel the speed)
-    ├── forward_test.py           # in-model correctness vs fp32 ground truth
-    ├── sparse_gemv_hip.cpp       # HIP/CDNA port for AMD MI300X
-    └── DESIGN_sparse_int4.md     # design + phase plan
-```
-
-## Build & run
+## Run it
 
 ```bash
 cd leankv/teal/kernels/cuda
-nvcc -O3 -arch=sm_89 sparse_gemv.cu       -o k && ./k    # fp16 bandwidth (85%)
-nvcc -O3 -arch=sm_89 sparse_int4_gemv.cu  -o k && ./k    # fused sparse-int4 kernel
+./setup_amd.sh && . "${VENV:-/root/venv}/bin/activate"   # ROCm 7.2, Python 3.12
+export PYTORCH_ROCM_ARCH=gfx950
 
-# end-to-end (needs torch; L4 / sm_89)
-python3 calibrate_simple.py --sparsity 0.40           # -> thresholds.json
-python3 bench_int4_fused_graph.py --thresholds thresholds.json   # 64 tok/s
-python3 ppl.py --thresholds thresholds.json           # quality
-python3 chat.py --thresholds thresholds.json          # interactive, streaming
+python bench_sparsity_ablation.py --windows 16 --repeats 3 --modes int4   # tok/s, token match, perplexity
+python test_w4a8.py && python test_decode_attention.py && python test_decode_head.py
 ```
 
-## Status (honest)
+| File | What |
+|---|---|
+| `sparse_int4_ext_wave64_direct.cu` | W4A8 projections and their fused epilogues, weight packing |
+| `decode_attention.cu`, `decode_head.cu` | Single-token attention; argmax and position advance |
+| `mistral_decode.py` | Installs the kernels into Hugging Face Mistral and captures the graph |
+| `decode_layer.cu` | Experimental persistent kernel, all layers in one launch |
+| `bench_sparsity_ablation.py`, `bench_decode_ops.py` | End-to-end and per-operator benchmarks |
 
-- Kernel: standalone 3.2× vs Triton; **end-to-end 45 tok/s (int4, ~+4% ppl) → 62 tok/s
-  (40% sparse)** on Mistral-7B, L4 — from a 16.7 dense baseline. On **Mistral-7B-Instruct**
-  the 40%-sparse config is **+8% ppl** with coherent chat (`chat.py`).
-- **HuggingFace `transformers` extension**, not a standalone engine — decode runs at ~half
-  the memory ceiling because of framework overhead, not the kernel (see Scope note above).
-- **LOP3 unpack** done (~1.06× kernel, negligible in-model — decode is bandwidth/occupancy
-  bound, not unpack bound).
-- **CUDA graphs** help only after fusion+tuning make decode launch-bound (1.02× → 1.2–2×).
-- **AMD:** The MI350X decode path runs on ROCm. [Measurements and reproduction steps](README_AMD.md)
+## Writeups
 
----
-
-<details>
-<summary><b>Background: the original LeanKV research (TEAL + TurboQuant)</b></summary>
-
-Two training-free inference optimizations, the foundation this kernel work builds on:
-
-- **TEAL** — magnitude-based activation sparsity ([ICLR 2025](https://arxiv.org/abs/2408.14690)).
-  Zeroes small activations so the GEMV can skip weight rows. **1.31× at B=1** on
-  Mistral-7B (16.9 → 22.2 tok/s, L4) with calibrated thresholds. B=1 only — at B>1,
-  dense batched GEMM wins.
-- **TurboQuant** — KV-cache compression to 3-bit via random rotation ([arXiv 2025](https://arxiv.org/abs/2504.19874)).
-  **4.5× compression, zero perplexity loss** (WikiText-2: 5.34 both FP16 and 3-bit).
-
-Modules: `leankv/teal/` (sparsity), `leankv/turboquant/` (KV compression),
-`scripts/` (calibration, benchmarks, quality eval). Both are research prototypes;
-the CUDA kernels above are the step toward the fused kernels production needs.
-
-</details>
+- [The full MI350X log](docs/mi350x.md): every measured step from 14 to 550.7 tokens/s, and what was tried and dropped.
+- [One launch for all 32 layers](docs/persistent-kernel.md): the persistent decoder kernel and why it is not faster yet.
+- [Activation sparsity on MI350X](docs/activation-sparsity.md): TEAL thresholds and three row-skip kernels, measured against the tiled kernel.
+- [Where it started](docs/nvidia-l4.md): CUDA against Triton on an NVIDIA L4, and the original TEAL and TurboQuant research.
