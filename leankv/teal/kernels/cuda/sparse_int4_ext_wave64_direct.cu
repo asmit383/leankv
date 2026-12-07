@@ -33,6 +33,7 @@ __device__ __forceinline__ half mul_round(half x, half y) {
     return __hmul_rn(x, y);
 #endif
 }
+
 __device__ void store_rope(half* query, int col, half a, half b, const Rotary& rope) {
     if (col >= 5120) {
         const int v = col - 5120;
@@ -101,6 +102,39 @@ __device__ void rms_normalize(half* out, const half* x, const half* weight, floa
     __syncthreads();
 }
 
+// W4A8 activations per 64-row split, without shared memory. The `columns` threads of a
+// split (adjacent lanes) hold 64 / columns consecutive values each, agree on
+// s = max|x| / 127 (after TEAL's threshold zeroes |x| <= threshold) through lane
+// shuffles, quantize q = round(x / s) and gather the split's sixteen int8 words (four
+// rows per word). Also returns sum(q) for the weights' -8 offset.
+template<int columns>
+__device__ __forceinline__ void quantize_split(const float* v, float threshold, int* q, float& scale, int& sum) {
+    constexpr int V = 64 / columns, W = V / 4;   // values and int8 words per thread
+    float x[V], m = 0.f;
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        x[j] = fabsf(v[j]) <= threshold ? 0.f : v[j];
+        m = fmaxf(m, fabsf(x[j]));
+    }
+    #pragma unroll
+    for (int offset = 1; offset < columns; offset *= 2) m = fmaxf(m, __shfl_xor(m, offset, 64));
+    const float inv = m > 0.f ? 127.f / m : 0.f;
+    int mine[W] = {}, s = 0;
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        const int value = min(127, max(-127, __float2int_rn(x[j] * inv)));
+        s += value;
+        mine[j / 4] |= (value & 0xFF) << (8 * (j % 4));
+    }
+    #pragma unroll
+    for (int offset = 1; offset < columns; offset *= 2) s += __shfl_xor(s, offset, 64);
+    const int first_lane = (threadIdx.x % 64) & ~(columns - 1);
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) q[w] = __shfl(mine[w % W], first_lane + w / W, 64);
+    scale = m / 127.f;
+    sum = s;
+}
+
 // Norm: x is the un-normalized hidden state (NORM_K wide); each workgroup applies the
 // layer's RMSNorm (norm_weight, eps) into shared memory first and reads its inputs there.
 template<int Outputs, bool AddResidual = false, bool Gate = false,
@@ -110,31 +144,27 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
                         Rotary rope = {}, const half* norm_weight = nullptr, float eps = 0.f) {
     const int splits = FixedSplits ? FixedSplits : runtime_splits;
     constexpr int pack = 32 / Outputs;  // input rows in one 16-byte load
+    constexpr int chunks = BLOCK_K / pack;
+    constexpr int rows = threads / columns;
     using Word = typename std::conditional<Outputs == 2, uint8_t, uint16_t>::type;
     struct alignas(16) Chunk { Word words[pack]; };
+    struct alignas(16) InputChunk { half values[pack]; };
     const int lane_col = threadIdx.x % columns;
     const int row = threadIdx.x / columns;
     const int col = (blockIdx.x * columns + lane_col) * Outputs;
     extern __shared__ float partials[];
-    if constexpr (Norm) {
-        __shared__ __attribute__((aligned(16))) half normalized[NORM_K];
-        rms_normalize<threads>(normalized, x, norm_weight, eps);
-        x = normalized;
-    }
-    for (int split = row; split < splits; split += threads / columns) {
-        float scale[Outputs], acc[Outputs] = {};
+
+    auto weight_chunk = [&](int split, int chunk) {
+        const size_t index = (((size_t)blockIdx.x * chunks + chunk) * splits + split) * columns + lane_col;
+        return reinterpret_cast<const Chunk*>(weights)[index];
+    };
+    auto accumulate = [&](int split, const Chunk* w, const float* scale) {
+        float acc[Outputs] = {};
         #pragma unroll
-        for (int j = 0; j < Outputs; ++j)
-            scale[j] = __half2float(scales[(size_t)(split * BLOCK_K / 128) * n + col + j]);
-        #pragma unroll
-        for (int chunk = 0; chunk < BLOCK_K / pack; ++chunk) {
-            size_t index = (((size_t)blockIdx.x * (BLOCK_K / pack) + chunk) * splits + split)
-                           * columns + lane_col;
-            const Chunk w = reinterpret_cast<const Chunk*>(weights)[index];
-            struct alignas(16) InputChunk { half values[pack]; };
+        for (int chunk = 0; chunk < chunks; ++chunk) {
             InputChunk xs;
             if constexpr (Gate || AddResidual)
-                xs = reinterpret_cast<const InputChunk*>(x)[split * (BLOCK_K / pack) + chunk];
+                xs = reinterpret_cast<const InputChunk*>(x)[split * chunks + chunk];
             #pragma unroll
             for (int i = 0; i < pack; ++i) {
                 float a;
@@ -143,11 +173,7 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
                 if (fabsf(a) <= threshold) a = 0.f;
                 #pragma unroll
                 for (int j = 0; j < Outputs; ++j) {
-                    int q;
-                    if constexpr (FixedSplits)
-                        q = static_cast<int32_t>(uint32_t(w.words[i]) << (28 - 4 * j)) >> 28;
-                    else
-                        q = ((w.words[i] >> (4 * j)) & 15) - 8;
+                    const int q = ((w[chunk].words[i] >> (4 * j)) & 15) - 8;
                     acc[j] += a * (q * scale[j]);
                 }
             }
@@ -155,6 +181,124 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
         #pragma unroll
         for (int j = 0; j < Outputs; ++j)
             partials[(split * columns + lane_col) * Outputs + j] = acc[j];
+    };
+    auto load_scales = [&](int split, float* scale) {
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j)
+            scale[j] = __half2float(scales[(size_t)(split * BLOCK_K / 128) * n + col + j]);
+    };
+
+    if constexpr (FixedSplits) {
+        // W4A8. Each thread loads its 64 / columns values of a split, RMS-normalizes them
+        // (Norm) and the split is quantized to int8 in registers (quantize_split). Every
+        // 32-bit weight word holds eight consecutive rows of one output (pack_weights):
+        // byte b carries row b in its low nibble and row 4 + b in its high nibble,
+        // offset-binary. So (u & 0x0F0F0F0F) and ((u >> 4) & 0x0F0F0F0F) are four unsigned
+        // weights each, and v_dot4_i32_i8 takes them against four int8 activations. Per
+        // split, exactly in int32:
+        //   sum((n - 8) q) = acc - 8 sum(q),  then * activation scale * group scale.
+        // The weights and scales of each thread's first split are loaded before the
+        // activation prologue, so their HBM latency overlaps it.
+        constexpr int V = BLOCK_K / columns;
+        auto load_values = [&](int split, float* v) {
+            #pragma unroll
+            for (int u = 0; u < V / 8; ++u) {
+                const uint4 raw = reinterpret_cast<const uint4*>(x + split * BLOCK_K + lane_col * V)[u];
+                const half* h = reinterpret_cast<const half*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) v[8 * u + j] = __half2float(h[j]);
+            }
+        };
+        uint4 first[chunks];
+        float first_scale[Outputs], first_values[V];
+        load_scales(row, first_scale);   // rows <= FixedSplits, so row is a valid split
+        #pragma unroll
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const Chunk c = weight_chunk(row, chunk);
+            first[chunk] = *reinterpret_cast<const uint4*>(&c);
+        }
+        load_values(row, first_values);
+        if constexpr (Norm && FixedSplits * BLOCK_K == NORM_K) {
+            // one split per thread here: every input is normalized by exactly one thread,
+            // with rms_normalize's roundings
+            __shared__ float waves[threads / 64];
+            float sum = 0.f;
+            #pragma unroll
+            for (int j = 0; j < V; ++j) sum += first_values[j] * first_values[j];
+            #pragma unroll
+            for (int offset = 32; offset > 0; offset /= 2) sum += __shfl_xor(sum, offset, 64);
+            if (threadIdx.x % 64 == 0) waves[threadIdx.x / 64] = sum;
+            __syncthreads();
+            sum = 0.f;
+            #pragma unroll
+            for (int w = 0; w < threads / 64; ++w) sum += waves[w];
+            const float inv = static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / NORM_K) + eps)));
+            #pragma unroll
+            for (int u = 0; u < V / 8; ++u) {
+                const uint4 raw = reinterpret_cast<const uint4*>(norm_weight + row * BLOCK_K + lane_col * V)[u];
+                const half* h = reinterpret_cast<const half*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float scaled = first_values[8 * u + j] * inv;
+                    asm volatile("" : "+v"(scaled));
+                    first_values[8 * u + j] =
+                        __half2float(__float2half(__half2float(__float2half(scaled)) * __half2float(h[j])));
+                }
+            }
+        }
+        for (int split = row; split < FixedSplits; split += rows) {
+            uint4 w[chunks];
+            float scale[Outputs], v[V];
+            if (split == row) {
+                #pragma unroll
+                for (int chunk = 0; chunk < chunks; ++chunk) w[chunk] = first[chunk];
+                #pragma unroll
+                for (int j = 0; j < Outputs; ++j) scale[j] = first_scale[j];
+                #pragma unroll
+                for (int j = 0; j < V; ++j) v[j] = first_values[j];
+            } else {
+                load_scales(split, scale);
+                #pragma unroll
+                for (int chunk = 0; chunk < chunks; ++chunk) {
+                    const Chunk c = weight_chunk(split, chunk);
+                    w[chunk] = *reinterpret_cast<const uint4*>(&c);
+                }
+                load_values(split, v);
+            }
+            int q[16], q_sum;   // the split's 64 int8 activations, four rows per word
+            float s;
+            quantize_split<columns>(v, threshold, q, s, q_sum);
+            int acc[Outputs] = {};
+            #pragma unroll
+            for (int chunk = 0; chunk < chunks; ++chunk) {
+                // chunk = half * Outputs + j: rows half * 32 .. + 32 of output j
+                const int half_rows = chunk / Outputs, j = chunk % Outputs;
+                const uint32_t words[4] = {w[chunk].x, w[chunk].y, w[chunk].z, w[chunk].w};
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int word = half_rows * 8 + 2 * k;   // rows 8k .. 8k + 3, then + 4 .. + 7
+                    acc[j] = __builtin_amdgcn_sdot4((int)(words[k] & 0x0F0F0F0Fu), q[word], acc[j], false);
+                    acc[j] = __builtin_amdgcn_sdot4((int)((words[k] >> 4) & 0x0F0F0F0Fu), q[word + 1], acc[j], false);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < Outputs; ++j)
+                partials[(split * columns + lane_col) * Outputs + j] = (float)(acc[j] - 8 * q_sum) * s * scale[j];
+        }
+    } else {
+        if constexpr (Norm) {
+            __shared__ __attribute__((aligned(16))) half normalized[NORM_K];
+            rms_normalize<threads>(normalized, x, norm_weight, eps);
+            x = normalized;
+        }
+        for (int split = row; split < splits; split += rows) {
+            Chunk w[chunks];
+            float scale[Outputs];
+            #pragma unroll
+            for (int chunk = 0; chunk < chunks; ++chunk) w[chunk] = weight_chunk(split, chunk);
+            load_scales(split, scale);
+            accumulate(split, w, scale);
+        }
     }
     __syncthreads();
 
@@ -200,10 +344,25 @@ torch::Tensor pack_weights(torch::Tensor w) {
     const int pack = 32 / outputs;
     const bool specialized = BLOCK_K == 64 && (k == 4096 || (k == 14336 && n == 4096));
     const int columns = specialized && k == 14336 ? 8 : 4;
-    // int8 marks two signed nibbles. uint8 denotes the original offset-binary layout.
-    if (specialized) w = w.bitwise_xor(0x88).view(at::kChar);
-    return w.reshape({k / BLOCK_K, BLOCK_K / pack, pack, n / (columns * outputs),
-                      columns, outputs / 2}).permute({3, 1, 0, 4, 2, 5}).contiguous();
+    if (!specialized) {
+        return w.reshape({k / BLOCK_K, BLOCK_K / pack, pack, n / (columns * outputs),
+                          columns, outputs / 2}).permute({3, 1, 0, 4, 2, 5}).contiguous();
+    }
+    // W4A8 layout for the specialized kernel (see project): one byte per (block of eight
+    // rows, b, output) with row b in the low nibble and row 4 + b in the high nibble, four
+    // bytes per 32-bit word, ordered [tile][half][output in thread][split][column][word][b]
+    // so a thread's 16-byte chunk is 32 consecutive rows of one output. int8 marks this
+    // layout; uint8 is the plain one.
+    auto q = torch::stack({w.bitwise_and(15), w.bitwise_right_shift(4)}, 2).reshape({k, n});
+    auto blocks = q.reshape({k / 8, 2, 4, n});
+    auto bytes = blocks.select(1, 0).bitwise_or(blocks.select(1, 1).bitwise_left_shift(4));   // [k/8][b][n]
+    const int64_t tiles = n / (columns * outputs);
+    return bytes.reshape({k / BLOCK_K, 2, 4, 4, tiles, columns, outputs})
+                .permute({4, 1, 6, 0, 5, 2, 3}).contiguous()
+                // the 6-dim packed shape gemv expects: chunk = half * outputs + output,
+                // 16 bytes per (tile, chunk, split, column)
+                .view({tiles, BLOCK_K / pack, k / BLOCK_K, columns, pack, outputs / 2})
+                .view(at::kChar);
 }
 
 template<int Outputs, bool AddResidual = false, bool Gate = false, bool Norm = false>
@@ -255,10 +414,11 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
     const size_t shared = (size_t)splits * columns * outputs * sizeof(float);
     TORCH_CHECK(shared <= 65536, "projection exceeds 64 KiB of workgroup shared memory");
     auto input = x.contiguous();
-    if ((gate || residual.has_value() || norm.has_value()) && reinterpret_cast<uintptr_t>(input.data_ptr()) % 16)
-        input = input.clone();
+    // every projection reads its activations as 16-byte vectors
+    if (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) input = input.clone();
     const half* nw = norm_weight(norm, input);
-    TORCH_CHECK(!nw || (gate && k == NORM_K), "a fused RMSNorm is supported on the 4096-wide gate/up projection");
+    TORCH_CHECK(!nw || (k == NORM_K && !residual && (gate || outputs == 2)),
+                "a fused RMSNorm needs a 4096-wide input and a gate/up or plain projection");
     auto y = torch::empty({1, 1, gate ? n/2 : n}, x.options().dtype(torch::kHalf));
     auto dst = reinterpret_cast<half*>(y.data_ptr<at::Half>());
     auto src = reinterpret_cast<const half*>(input.data_ptr<at::Half>());
@@ -277,7 +437,9 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
         launch<2, true>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n,
             reinterpret_cast<const half*>(residual->data_ptr<at::Half>()));
     } else if (outputs == 2) {
-        launch<2>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n, nullptr);
+        if (nw) launch<2, false, false, true>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n,
+                                              nullptr, nw, (float)eps);
+        else launch<2>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n, nullptr);
     } else {
         launch<4>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n, nullptr);
     }
@@ -299,8 +461,8 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
         TORCH_CHECK(tensor.device()==x.device() && tensor.is_contiguous(),"invalid QKV device or strides");
     c10::cuda::CUDAGuard guard(x.device());
     auto y = torch::empty_like(x);
+    if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) x = x.clone();   // 16-byte activation loads
     const half* nw = norm_weight(norm, x);
-    TORCH_CHECK(!nw || reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "fused RMSNorm needs a 16-byte aligned input");
     Rotary rope{reinterpret_cast<const half*>(cos.data_ptr<at::Half>()),
                 reinterpret_cast<const half*>(sin.data_ptr<at::Half>()),
                 position.data_ptr<int64_t>(),slot.data_ptr<int64_t>(),
@@ -315,7 +477,8 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
         project<2,false,false,64,4,256,true,true><<<768,256,2048,stream>>>(
             dst, src, wp, sp, threshold, 6144, 64, nullptr, rope, nw, (float)eps);
     } else {
-        project<2,false,false,64,4,256,true><<<768,256,2048,stream>>>(dst, src, wp, sp, threshold, 6144, 64, nullptr, rope);
+        project<2,false,false,64,4,256,true><<<768,256,2048,stream>>>(
+            dst, src, wp, sp, threshold, 6144, 64, nullptr, rope);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;

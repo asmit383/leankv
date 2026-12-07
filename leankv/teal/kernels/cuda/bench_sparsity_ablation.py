@@ -60,6 +60,8 @@ class Decode:
                                  device=model.device, dtype=torch.float16)
         self.pos = torch.zeros(1, device=model.device, dtype=torch.long)
         self.token = torch.ones((1, 1), device=model.device, dtype=torch.long)
+        # fused decode: one kernel picks the token and advances the position
+        self.advance = getattr(model, "_leankv_greedy_advance", None)
 
     def logits(self, ids, positions):
         return self.model(ids, position_ids=positions.view(1, -1), cache_position=positions,
@@ -81,6 +83,13 @@ class Decode:
         return graph
 
     def greedy(self):
+        if self.advance is None:
+            return self.reference_greedy()
+        hidden = self.model.model(self.token, position_ids=self.pos.view(1, -1), cache_position=self.pos,
+                                  past_key_values=self.cache, use_cache=True)[0]
+        self.advance(self.model.lm_head(hidden), self.token, self.pos)
+
+    def reference_greedy(self):
         self.token.copy_(self.logits(self.token, self.pos).argmax(-1, keepdim=True))
         self.pos.add_(1)
 
@@ -98,7 +107,8 @@ class Decode:
                 step()
                 ids.append(self.token.item())
             return ids
-        if trajectory(self.greedy) != trajectory(graph.replay):
+        reference = trajectory(self.reference_greedy)
+        if trajectory(self.greedy) != reference or trajectory(graph.replay) != reference:
             raise RuntimeError("Captured greedy decode diverged from eager static-cache decode")
 
     def time_decode(self, graph, prompt):
@@ -162,6 +172,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--modes", nargs="+", choices=list(MODES), default=["fp16", "int4", "int4_40", "int4_50"],
                         help="rowskip* modes run gate/up and down on sparse_int4_rowskip.cu")
+    parser.add_argument("--int4-head", action="store_true",
+                        help="int4 modes also quantize lm_head, with the final RMSNorm fused into it")
     args = parser.parse_args()
     if args.windows < 0 or args.repeats < 1:
         parser.error("windows must be nonnegative and repeats must be positive")
@@ -187,7 +199,7 @@ def main():
         if mode != "fp16":
             data = thresholds(mode, model.config.num_hidden_layers)
             install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True,
-                         mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None)
+                         mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None, head=args.int4_head)
             install_decode_ops(model, CAPACITY)
         decode = Decode(model)
         graph = decode.capture(decode.greedy)

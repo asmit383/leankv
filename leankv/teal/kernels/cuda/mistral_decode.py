@@ -181,4 +181,39 @@ def install_decode_ops(model, capacity, fuse_norms=True):
                 _wrap_layer(layer, norm_ext.add_rms, fused)
             _wrap_norm(layer.input_layernorm, rms)
             _wrap_norm(layer.post_attention_layernorm, rms)
-        _wrap_norm(model.model.norm, rms)
+        head = getattr(model.lm_head, "_leankv_norm_head", None)
+        if fuse_norms and head is not None:
+            _fuse_final_norm(model, head)
+        else:
+            _wrap_norm(model.model.norm, rms)
+    if attend is not None:
+        _skip_decode_mask(model.model)
+    model._leankv_greedy_advance = load_ext("decode_head").greedy_advance
+
+
+def _fuse_final_norm(model, head):
+    """Decode only: the final RMSNorm runs inside the int4 lm_head kernel."""
+    norm, lm_head = model.model.norm, model.lm_head
+    norm_forward, head_forward = norm.forward, lm_head.forward
+    decode = lambda x: x.shape == (1, 1, 4096) and x.is_contiguous() and x.dtype == torch.float16
+    norm.forward = lambda x: x if decode(x) else norm_forward(x)
+    lm_head.forward = lambda x: head(x, norm) if decode(x) else head_forward(x)
+
+
+def _skip_decode_mask(mistral):
+    """decode_attention reads only positions up to cache_position, so a single-token
+    static-cache step does not need the causal mask Transformers builds every step.
+    Prefill and every other call still get the real mask."""
+    original = mistral._update_causal_mask
+    placeholder = {}
+
+    def update(attention_mask, input_tensor, cache_position, past_key_values, *args, **kwargs):
+        if (input_tensor.shape[:2] == (1, 1) and type(past_key_values) is StaticCache
+                and attention_mask is None):
+            key = (input_tensor.device, past_key_values.get_max_length())
+            if key not in placeholder:
+                placeholder[key] = torch.zeros(1, 1, 1, key[1], device=key[0], dtype=input_tensor.dtype)
+            return placeholder[key]
+        return original(attention_mask, input_tensor, cache_position, past_key_values, *args, **kwargs)
+
+    mistral._update_causal_mask = update

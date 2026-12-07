@@ -7,9 +7,11 @@ from mistral_qkv import install_qkv
 
 
 @torch.no_grad()
-def install_int4(model, ext, tget, blockk, fused_decode, mlp_ext=None):
+def install_int4(model, ext, tget, blockk, fused_decode, mlp_ext=None, head=False):
     """`mlp_ext` (fused decode only) runs gate/up and down on a different extension,
-    e.g. the row-skipping kernel, with weights prepared for that extension."""
+    e.g. the row-skipping kernel, with weights prepared for that extension.
+    `head` also quantizes lm_head; with a fused-norm extension, install_decode_ops then
+    applies the final RMSNorm inside it."""
     device = model.device
     group_size = 128
 
@@ -52,3 +54,12 @@ def install_int4(model, ext, tget, blockk, fused_decode, mlp_ext=None):
         mlp.gate_proj.forward = gate_fwd
         mlp.up_proj.forward = (lambda x, gt=gt: gt["u"] if dec(x) else F.linear(x, gt["wu"]))
         install_single(mlp.down_proj, tget(i, "down"))
+
+    if head:
+        Wh, Sh = quantize_int4(model.lm_head.weight)
+        wh = model.lm_head.weight.data
+        model.lm_head.forward = lambda x: ext.sparse_int4_gemv(x, Wh, Sh, 0.0) if dec(x) else F.linear(x, wh)
+        if getattr(ext, "fused_rms_norm", False):
+            # decode only: x is the un-normalized final hidden state
+            model.lm_head._leankv_norm_head = lambda x, norm: ext.sparse_int4_gemv(
+                x, Wh, Sh, 0.0, None, False, norm.weight, norm.variance_epsilon)
