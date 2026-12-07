@@ -180,7 +180,20 @@ Row skipping does convert sparsity into time: at 50% the 128-row variant is 32% 
 | Offset subtracted from every weight | Two masks unpack eight nibbles into bytes, each byte converts to float in one instruction, and the −8 offset is applied once per scale group as `scale · (Σ a·q − 8·Σ a)` |
 | Separate SiLU(gate)·up and residual kernels | Same epilogues as the tiled kernel, in the finishing workgroup, so it drops into `install_mlp` unchanged |
 
-`test_rowskip.py` checks it against an FP32 reference on the Mistral MLP shapes: both tile widths, automatic and explicit splits, plain, residual and SiLU-gate epilogues, thresholds from none to everything pruned, three repeated calls (bitwise identical, so the tickets reset) and graph replay with new inputs. All 75 cases passed the 3e-3 relative-error bound on CUDA (RTX 4090, PyTorch 2.12); reported errors ranged from 2.6e-4 to 1.1e-3. MI350X timing is pending: no MI350X was available on Runcrate when it was finished.
+`test_rowskip.py` checks it against an FP32 reference on the Mistral MLP shapes: both tile widths, automatic and explicit splits, plain, residual and SiLU-gate epilogues, thresholds from none to everything pruned, three repeated calls (bitwise identical, so the tickets reset) and graph replay with new inputs. All 75 cases passed the 3e-3 relative-error bound on CUDA (RTX 4090, PyTorch 2.12); reported errors ranged from 2.6e-4 to 1.1e-3.
+
+On MI350X it is a regression. Measured with the same `bench_rowskip.py` on the real 32-layer Mistral weights (MI350X VF, ROCm 7.2, `gfx950`):
+
+| µs per layer-projection | Tiled | Row-skip 64B | Row-skip 128B |
+|---|---:|---:|---:|
+| Gate/up, no pruning | 25.3 | 118.0 | 143.9 |
+| Gate/up, 50% | 25.0 | 92.2 | 112.6 |
+| Down, no pruning | 17.0 | 53.9 | 65.5 |
+| Down, 50% | 17.0 | 45.4 | 55.7 |
+
+The 64- and 128-byte row segments only reach ~0.5 TB/s against ~2.3 TB/s for the tiled kernel, so the wider 16-byte loads did not recover the first prototype's 512-byte segment efficiency. The last-arrival ticket also hurts: the final split of each output tile sums every partial serially, and that cost grows with the split count. With a 512-byte tile, 8 splits take 77.5 µs, 16 take 102.8 and 32 take 172.4, whereas the v1 prototype's separate finish kernel (one thread per output) stays at 36.8–40.2 µs. v2's best wide-tile configuration is still about 2x v1 and 3x tiled.
+
+The next design should keep v1's streaming shape — one 512-byte row per wave, 8-byte load per lane, 128 rows per split — and replace the ticket with a parallel finish kernel (or v1's atomics), rather than fusing the finish into the last arriving block. Raw logs, the experiments and the full diagnosis are in `leankv/teal/kernels/cuda/logs_amd/rowskip_v2_mi350x/SUMMARY.md` (local measurement artifacts, ignored by git like the other `logs_amd` files).
 
 To time it against the tiled kernel and in the full model:
 
