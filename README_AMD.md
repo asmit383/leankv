@@ -214,7 +214,7 @@ v3 is 3.6x faster than v2 on gate/up and 2.2x on down, and pruning now turns int
 
 The rest of the gap is fixed cost, not bytes. With every row pruned, so no weight is read, v3 still takes about 10 µs on gate/up and 11–14 µs on down. A trace of one gate/up call puts the finish kernel at 4.7 µs and the row-streaming kernel at 6.8 µs with nothing to stream; an empty kernel inside a graph costs about 3 µs on this GPU. Two alternatives were measured and dropped:
 
-- **Last-arriving-workgroup reduction** (one launch): it needs agent-scope release/acquire fences around the ticket so other XCDs' partials are visible, and measured 2–5x slower than the separate finish kernel (gate/up 69.5 vs 31.6 µs with a 256B tile).
+- **Last-arriving-workgroup reduction** (one launch): it needs device-scope release/acquire fences around the ticket so partials written on other XCDs are visible, and measured 2–5x slower than the separate finish kernel (gate/up 69.5 vs 31.6 µs with a 256B tile).
 - **A single split** (no finish kernel): too few workgroups to fill 256 compute units (gate/up 56.8 µs with a 64B tile, 122 µs with 256B).
 
 ```bash

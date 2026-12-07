@@ -24,7 +24,7 @@
 // With a single split the workgroup applies the epilogue itself and finish is skipped.
 // Two launches keep the cross-workgroup reduction fully parallel; the kernel boundary
 // makes the partials visible across XCDs. (A last-arriving-workgroup reduction needs
-// agent-scope fences that write back and invalidate L2 on MI350X, and measured 2-5x
+// device-scope fences that write back and invalidate L2 on MI350X, and measured 2-5x
 // slower.) The result is deterministic and CUDA-graph safe.
 // Unpacking: two masks give the low and high nibbles of four bytes each, every byte
 // converts to float in one instruction, and the -8 offset is folded in per scale
