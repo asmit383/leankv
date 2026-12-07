@@ -1,8 +1,8 @@
 """Correctness of sparse_int4_rowskip.cu on synthetic data, any GPU (CUDA or ROCm).
 
-Covers the Mistral MLP shapes, both tile widths, automatic and explicit splits,
-the plain / residual / SiLU-gate epilogues, thresholds from 0 to everything-pruned,
-repeated calls (ticket reset) and CUDA-graph replay.
+Covers the Mistral MLP shapes, all four tile widths (64-512 bytes), automatic and
+explicit splits, the plain / residual / SiLU-gate epilogues, thresholds from 0 to
+everything-pruned, repeated calls (bitwise identical) and CUDA-graph replay.
 
     python test_rowskip.py
 """
@@ -44,11 +44,12 @@ for K, N, gate, res in ((4096, 28672, True, False), (14336, 4096, False, True), 
     packed, scale = quantize(torch.randn(N, K, device="cuda") * 0.02)
     x = (torch.randn(1, 1, K, device="cuda") * 0.5).half()
     residual = torch.randn(1, 1, N, device="cuda").half() if res else None
-    for tile in (64, 128):
-        for split in (0, 512, K // 4 if K // 4 <= 4096 else 2048):
+    for tile in (64, 128, 256, 512):
+        tiled = ext.pack_weights(packed, tile)
+        for split in (0, 512, K // 4 if K // 4 <= 4096 else 2048) + ((K,) if K <= 4096 else ()):
             for t in (0.0, 0.3, 0.67, 10.0):
                 ref = reference(x, packed, scale, t, residual, gate)
-                outs = [ext.sparse_int4_gemv(x, packed, scale, t, residual, gate, split, tile).float().flatten()
+                outs = [ext.sparse_int4_gemv(x, tiled, scale, t, residual, gate, split).float().flatten()
                         for _ in range(3)]
                 err = ((outs[0] - ref).abs().max() / ref.abs().max().clamp_min(1e-6)).item()
                 same = all(torch.equal(outs[0], o) for o in outs[1:])
@@ -58,7 +59,8 @@ for K, N, gate, res in ((4096, 28672, True, False), (14336, 4096, False, True), 
                       f"split={split:4} t={t:5}: rel err {err:.1e}, repeatable {same}")
 
 # graph replay: capture once, change x in place, replay
-packed, scale = quantize(torch.randn(28672, 4096, device="cuda") * 0.02)
+raw, scale = quantize(torch.randn(28672, 4096, device="cuda") * 0.02)
+packed = ext.pack_weights(raw)
 x = (torch.randn(1, 1, 4096, device="cuda") * 0.5).half()
 s = torch.cuda.Stream()
 s.wait_stream(torch.cuda.current_stream())
@@ -72,7 +74,7 @@ for _ in range(3):
     x.copy_((torch.randn(1, 1, 4096, device="cuda") * 0.5).half())
     g.replay()
     torch.cuda.synchronize()
-    ref = reference(x, packed, scale, 0.3, None, True)
+    ref = reference(x, raw, scale, 0.3, None, True)
     err = ((y.float().flatten() - ref).abs().max() / ref.abs().max()).item()
     failures += err >= 3e-3
     print(f"{'ok ' if err < 3e-3 else 'BAD'} graph replay: rel err {err:.1e}")

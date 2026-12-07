@@ -5,19 +5,27 @@
 // 16-row groups are almost never all pruned (0.1% for gate/up and down at a 50%
 // target), so that layout cannot skip traffic.
 //
-// Here weights stay in the plain row-major [K, N/2] layout, so input row k of an
-// output tile is one contiguous TILE_BYTES segment. A workgroup owns one output tile
-// and one split of K:
+// Layout (pack_weights): tile-major [N/(2*TILE), K, TILE] bytes. Output tile t holds,
+// for every input row k, the TILE bytes (2*TILE int4 outputs) of that row, so
+//   - a pruned row is one TILE-byte segment the kernel never reads, and
+//   - with no pruning a workgroup's rows are adjacent: it streams one contiguous
+//     block, the same access shape as the tiled kernel.
+// The tensor's shape carries TILE, so weights always match the kernel that reads them.
+//
+// stream_rows: a workgroup owns one tile and one split of K.
 //   1. compact: an ordered ballot prefix-sum lists the split's active rows (and their
 //      activations) in shared memory;
-//   2. stream: 16-byte loads, TILE_BYTES/16 lanes per row, several rows in flight per
-//      wave; a pruned row costs no bytes;
+//   2. stream: TILE/16 lanes per row, one 16-byte load each, SLOTS rows per step and
+//      UNROLL steps in flight; a pruned row costs no bytes;
 //   3. reduce: lanes that share outputs reduce with xor shuffles, waves through shared
-//      memory, and the split's partial goes to a persistent fp32 scratch row;
-//   4. finish: the last split to arrive for a tile (atomic ticket) sums the partials
-//      in split order, converts to fp16 (plus residual, or SiLU(gate)*up) and resets
-//      its ticket, so one launch does the whole projection and the result is
-//      deterministic and CUDA-graph safe.
+//      memory, and the split's fp32 partial goes to its own scratch row (plain stores).
+// finish: one thread per output sums the split partials in split order, converts to
+// fp16 and applies the epilogue (residual, or SiLU(gate)*up for interleaved gate/up).
+// With a single split the workgroup applies the epilogue itself and finish is skipped.
+// Two launches keep the cross-workgroup reduction fully parallel; the kernel boundary
+// makes the partials visible across XCDs. (A last-arriving-workgroup reduction needs
+// agent-scope fences that write back and invalidate L2 on MI350X, and measured 2-5x
+// slower.) The result is deterministic and CUDA-graph safe.
 // Unpacking: two masks give the low and high nibbles of four bytes each, every byte
 // converts to float in one instruction, and the -8 offset is folded in per scale
 // group (sum a*(q-8) = sum a*q - 8*sum a), so there is no per-weight subtract.
@@ -33,14 +41,10 @@
 constexpr int WAVE = 64;
 __device__ __forceinline__ unsigned long long wave_ballot(bool p) { return __ballot(p); }
 __device__ __forceinline__ float wave_xor(float v, int m) { return __shfl_xor(v, m, WAVE); }
-__device__ __forceinline__ float load_coherent(const float *p) {
-    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
 #else
 constexpr int WAVE = 32;
 __device__ __forceinline__ unsigned long long wave_ballot(bool p) { return __ballot_sync(0xffffffffu, p); }
 __device__ __forceinline__ float wave_xor(float v, int m) { return __shfl_xor_sync(0xffffffffu, v, m); }
-__device__ __forceinline__ float load_coherent(const float *p) { return *(volatile const float *)p; }
 #endif
 
 namespace {
@@ -54,22 +58,54 @@ constexpr int MAX_ROWS = 4096;          // rows per split held in shared memory
 
 enum Epilogue { PLAIN = 0, RESIDUAL = 1, GATE = 2 };
 
-template <int TILE_BYTES, int MODE>
+__device__ __forceinline__ float split_sum(const float *__restrict__ partials, int splits, int N, int n) {
+    // all loads of a batch issue before any add: the finish kernel is latency-bound
+    float s = 0.f;
+    int sp = 0;
+    for (; sp + 8 <= splits; sp += 8) {
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = partials[(size_t)(sp + u) * N + n];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) s += v[u];   // split order kept: deterministic
+    }
+    for (; sp < splits; ++sp) s += partials[(size_t)sp * N + n];
+    return s;
+}
+
+// Output i of the projection from its fp32 sum(s): fp16, plus residual, or
+// SiLU(g_i) * u_i over interleaved [g0, u0, g1, u1, ...] for gate/up.
+template <int MODE>
+__device__ __forceinline__ void emit(half *__restrict__ y, const half *__restrict__ residual, int i,
+                                     float sum, float up = 0.f) {
+    if constexpr (MODE == GATE) {
+        const float g = __half2float(__float2half(sum));
+        const half act = __float2half(g / (1.f + expf(-g)));
+        y[i] = __hmul(act, __float2half(up));
+    } else {
+        half out = __float2half(sum);
+        if constexpr (MODE == RESIDUAL) out = __hadd(out, residual[i]);
+        y[i] = out;
+    }
+}
+
+// DIRECT (one split): the workgroup holds the full sums and writes the outputs itself.
+// Otherwise it writes its split's fp32 partial and the finish kernel combines them.
+template <int TILE, int MODE, bool DIRECT>
 __global__ void __launch_bounds__(THREADS)
-rowskip(half *__restrict__ y, const half *__restrict__ x, const uint8_t *__restrict__ Wq,
-        const half *__restrict__ scales, float threshold, int N, int rows_per_split,
-        float *__restrict__ partials, unsigned *__restrict__ tickets, const half *__restrict__ residual) {
-    constexpr int LANES_PER_ROW = TILE_BYTES / 16;
-    constexpr int ROWS_PER_WAVE = WAVE / LANES_PER_ROW;
-    constexpr int STEP = WAVES * ROWS_PER_WAVE;          // rows per workgroup step
-    constexpr int TILE_N = TILE_BYTES * 2;               // outputs per tile
+stream_rows(float *__restrict__ partials, const half *__restrict__ x, const uint8_t *__restrict__ Wq,
+            const half *__restrict__ scales, float threshold, int K, int N, int rows_per_split,
+            half *__restrict__ y, const half *__restrict__ residual) {
+    constexpr int LANES_PER_ROW = TILE / 16;
+    constexpr int SLOTS = THREADS / LANES_PER_ROW;       // rows per workgroup step
+    constexpr int TILE_N = TILE * 2;                     // outputs per tile
+    static_assert(LANES_PER_ROW <= WAVE && TILE_N <= THREADS * 4, "tile too wide");
 
     extern __shared__ unsigned char smem[];
-    float *red = reinterpret_cast<float *>(smem);                      // [WAVES][TILE_N]
-    float *vals = red + WAVES * TILE_N;                                 // [rows_per_split]
+    float *red = reinterpret_cast<float *>(smem);                       // [WAVES][TILE_N]
+    float *vals = red + WAVES * TILE_N;                                  // [rows_per_split]
     unsigned short *rows = reinterpret_cast<unsigned short *>(vals + rows_per_split);
     __shared__ int wave_total[WAVES];
-    __shared__ bool last;
 
     const int tid = threadIdx.x, lane = tid % WAVE, wave = tid / WAVE;
     const int tile = blockIdx.x, split = blockIdx.y;
@@ -93,12 +129,11 @@ rowskip(half *__restrict__ y, const half *__restrict__ x, const uint8_t *__restr
         __syncthreads();
     }
 
-    // 2. stream only the active rows
-    const int sub = lane % LANES_PER_ROW;
-    const int slot = wave * ROWS_PER_WAVE + lane / LANES_PER_ROW;
+    // 2. stream only the active rows of this tile's contiguous block
+    const int sub = tid % LANES_PER_ROW;
+    const int slot = tid / LANES_PER_ROW;
     const int n0 = tile * TILE_N + sub * OUT;
-    const size_t stride = (size_t)N / 2;
-    const uint8_t *base = Wq + (size_t)k0 * stride + (size_t)tile * TILE_BYTES + sub * 16;
+    const uint8_t *base = Wq + ((size_t)tile * K + k0) * TILE + sub * 16;
 
     float acc[OUT], part[OUT];
 #pragma unroll
@@ -137,21 +172,22 @@ rowskip(half *__restrict__ y, const half *__restrict__ x, const uint8_t *__restr
     };
 
     int e = slot;
-    for (; e + (UNROLL - 1) * STEP < count; e += UNROLL * STEP) {
+    for (; e + (UNROLL - 1) * SLOTS < count; e += UNROLL * SLOTS) {
         int r[UNROLL]; float a[UNROLL]; uint4 w[UNROLL];
 #pragma unroll
         for (int u = 0; u < UNROLL; ++u) {
-            r[u] = rows[e + u * STEP]; a[u] = vals[e + u * STEP];
-            w[u] = *reinterpret_cast<const uint4 *>(base + (size_t)r[u] * stride);
+            r[u] = rows[e + u * SLOTS]; a[u] = vals[e + u * SLOTS];
+            w[u] = *reinterpret_cast<const uint4 *>(base + (size_t)r[u] * TILE);
         }
 #pragma unroll
         for (int u = 0; u < UNROLL; ++u) fma_row(r[u], a[u], w[u]);
     }
-    for (; e < count; e += STEP)
-        fma_row(rows[e], vals[e], *reinterpret_cast<const uint4 *>(base + (size_t)rows[e] * stride));
+    for (; e < count; e += SLOTS)
+        fma_row(rows[e], vals[e], *reinterpret_cast<const uint4 *>(base + (size_t)rows[e] * TILE));
     if (group >= 0) flush();
 
-    // 3. reduce lanes that share outputs, then waves, into this split's partial row
+    // 3. reduce lanes that share outputs, then waves; every (split, output) is written,
+    //    zero when the split had no active rows
 #pragma unroll
     for (int j = 0; j < OUT; ++j)
         for (int m = LANES_PER_ROW; m < WAVE; m *= 2) acc[j] += wave_xor(acc[j], m);
@@ -160,98 +196,113 @@ rowskip(half *__restrict__ y, const half *__restrict__ x, const uint8_t *__restr
         for (int j = 0; j < OUT; ++j) red[wave * TILE_N + sub * OUT + j] = acc[j];
     }
     __syncthreads();
-    if (tid < TILE_N) {
+    auto total = [&](int o) {
         float s = 0.f;
 #pragma unroll
-        for (int w = 0; w < WAVES; ++w) s += red[w * TILE_N + tid];
-        partials[(size_t)split * N + tile * TILE_N + tid] = s;
-        __threadfence();
-    }
-    __syncthreads();
-
-    // 4. the last split of this tile sums the partials in split order and finishes
-    if (tid == 0) last = atomicAdd(&tickets[tile], 1u) == gridDim.y - 1;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    auto total = [&](int n) {
-        float s = 0.f;
-        for (int sp = 0; sp < (int)gridDim.y; ++sp) s += load_coherent(&partials[(size_t)sp * N + n]);
+        for (int w = 0; w < WAVES; ++w) s += red[w * TILE_N + o];
         return s;
     };
-    if constexpr (MODE == GATE) {
-        // interleaved [g0, u0, g1, u1, ...]: output i = SiLU(g_i) * u_i
-        if (tid < TILE_N / 2) {
-            const int n = tile * TILE_N + 2 * tid;
-            const float g = __half2float(__float2half(total(n)));
-            const half act = __float2half(g / (1.f + expf(-g)));
-            y[n / 2] = __hmul(act, __float2half(total(n + 1)));
+    if constexpr (DIRECT) {
+        if constexpr (MODE == GATE) {
+            for (int o = tid; o < TILE_N / 2; o += THREADS)
+                emit<GATE>(y, residual, tile * TILE_N / 2 + o, total(2 * o), total(2 * o + 1));
+        } else {
+            for (int o = tid; o < TILE_N; o += THREADS) emit<MODE>(y, residual, tile * TILE_N + o, total(o));
         }
-    } else if (tid < TILE_N) {
-        const int n = tile * TILE_N + tid;
-        half out = __float2half(total(n));
-        if constexpr (MODE == RESIDUAL) out = __hadd(out, residual[n]);
-        y[n] = out;
+    } else {
+        for (int o = tid; o < TILE_N; o += THREADS) partials[(size_t)split * N + tile * TILE_N + o] = total(o);
     }
-    if (tid == 0) tickets[tile] = 0;
 }
 
-// One scratch area per device, allocated on first use (before graph capture) and
-// never freed: fp32 split partials plus one ticket per output tile.
-constexpr size_t SCRATCH_FLOATS = 1 << 20;
-constexpr size_t MAX_TILES = 1 << 12;
-struct Scratch { float *partials = nullptr; unsigned *tickets = nullptr; int cus = 0; };
+template <int MODE>
+__global__ void finish(half *__restrict__ y, const float *__restrict__ partials, int splits, int N,
+                       const half *__restrict__ residual) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (MODE == GATE) {
+        if (i < N / 2) emit<GATE>(y, residual, i, split_sum(partials, splits, N, 2 * i),
+                                  split_sum(partials, splits, N, 2 * i + 1));
+    } else {
+        if (i < N) emit<MODE>(y, residual, i, split_sum(partials, splits, N, i));
+    }
+}
 
-Scratch &scratch(int device, cudaStream_t stream) {
+// fp32 split partials, one scratch area per device, allocated on first use (before
+// graph capture) and never freed.
+constexpr size_t SCRATCH_FLOATS = 1 << 21;
+struct Scratch { float *partials = nullptr; int cus = 0; };
+
+Scratch &scratch(int device) {
     static Scratch per_device[64];
     Scratch &s = per_device[device];
     if (!s.partials) {
         C10_CUDA_CHECK(cudaMalloc(&s.partials, SCRATCH_FLOATS * sizeof(float)));
-        C10_CUDA_CHECK(cudaMalloc(&s.tickets, MAX_TILES * sizeof(unsigned)));
-        C10_CUDA_CHECK(cudaMemsetAsync(s.tickets, 0, MAX_TILES * sizeof(unsigned), stream));
         s.cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     }
     return s;
 }
 
-template <int TILE_BYTES>
-void launch(int mode, dim3 grid, size_t shared, cudaStream_t stream, half *y, const half *x,
-            const uint8_t *w, const half *sc, float t, int N, int rows, Scratch &s, const half *res) {
-    if (mode == GATE)
-        rowskip<TILE_BYTES, GATE><<<grid, THREADS, shared, stream>>>(y, x, w, sc, t, N, rows, s.partials, s.tickets, res);
-    else if (mode == RESIDUAL)
-        rowskip<TILE_BYTES, RESIDUAL><<<grid, THREADS, shared, stream>>>(y, x, w, sc, t, N, rows, s.partials, s.tickets, res);
-    else
-        rowskip<TILE_BYTES, PLAIN><<<grid, THREADS, shared, stream>>>(y, x, w, sc, t, N, rows, s.partials, s.tickets, res);
+struct Launch {
+    dim3 grid; size_t shared; cudaStream_t stream;
+    float *partials; const half *x; const uint8_t *w; const half *scales; float threshold;
+    int K, N, rows; half *y; const half *residual;
+};
+
+template <int TILE, int MODE>
+void stream(const Launch &l) {
+    if (l.grid.y == 1) {
+        stream_rows<TILE, MODE, true><<<l.grid, THREADS, l.shared, l.stream>>>(
+            l.partials, l.x, l.w, l.scales, l.threshold, l.K, l.N, l.rows, l.y, l.residual);
+    } else {
+        stream_rows<TILE, MODE, false><<<l.grid, THREADS, l.shared, l.stream>>>(
+            l.partials, l.x, l.w, l.scales, l.threshold, l.K, l.N, l.rows, l.y, l.residual);
+    }
+}
+
+template <int MODE>
+void stream_tile(int tile, const Launch &l) {
+    switch (tile) {
+        case 64:  stream<64, MODE>(l); break;
+        case 128: stream<128, MODE>(l); break;
+        case 256: stream<256, MODE>(l); break;
+        default:  stream<512, MODE>(l); break;
+    }
+}
+
+torch::Tensor pack_weights(torch::Tensor w, int64_t tile_bytes) {
+    TORCH_CHECK(w.dim() == 2 && w.scalar_type() == torch::kUInt8, "expected packed uint8 weights [K, N/2]");
+    TORCH_CHECK(tile_bytes == 64 || tile_bytes == 128 || tile_bytes == 256 || tile_bytes == 512,
+                "tile_bytes must be 64, 128, 256 or 512");
+    TORCH_CHECK(w.size(1) % tile_bytes == 0, "N/2 must be a multiple of tile_bytes");
+    return w.view({w.size(0), w.size(1) / tile_bytes, tile_bytes}).permute({1, 0, 2}).contiguous();
 }
 
 torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales, double threshold,
-                   std::optional<torch::Tensor> residual, bool gate, int64_t split_rows, int64_t tile_bytes) {
+                   std::optional<torch::Tensor> residual, bool gate, int64_t split_rows) {
     TORCH_CHECK(x.is_cuda() && x.device() == weights.device() && x.device() == scales.device(),
                 "expected input, weights and scales on the same GPU");
-    TORCH_CHECK(weights.dim() == 2 && weights.scalar_type() == torch::kUInt8 && weights.is_contiguous(),
-                "expected row-major packed uint8 weights [K, N/2]");
-    TORCH_CHECK(tile_bytes == 64 || tile_bytes == 128, "tile_bytes must be 64 or 128");
+    TORCH_CHECK(weights.dim() == 3 && weights.scalar_type() == torch::kUInt8 && weights.is_contiguous(),
+                "expected tile-major weights [tiles, K, tile_bytes]: use pack_weights");
     const c10::cuda::CUDAGuard guard(x.device());
-    auto stream = at::cuda::getCurrentCUDAStream();
-    Scratch &s = scratch(x.get_device(), stream);
+    auto stream_ = at::cuda::getCurrentCUDAStream();
+    Scratch &s = scratch(x.get_device());
 
-    const int K = weights.size(0), N = weights.size(1) * 2, tile_n = 2 * tile_bytes;
+    const int tiles = weights.size(0), K = weights.size(1), tile = weights.size(2);
+    const int N = tiles * tile * 2;
+    TORCH_CHECK(tile == 64 || tile == 128 || tile == 256 || tile == 512, "unsupported tile width");
     TORCH_CHECK(x.numel() == K && x.scalar_type() == torch::kHalf, "expected fp16 x with K elements");
-    TORCH_CHECK(K % G == 0 && N % tile_n == 0, "K must be a multiple of 128, N of the tile");
+    TORCH_CHECK(K % G == 0, "K must be a multiple of 128");
     TORCH_CHECK(scales.dim() == 2 && scales.size(0) == K / G && scales.size(1) == N && scales.is_contiguous(),
                 "expected group scales [K/128, N]");
-    const int tiles = N / tile_n;
     int splits;
     if (split_rows > 0) {
         TORCH_CHECK(K % split_rows == 0, "split_rows must divide K");
         splits = K / split_rows;
-    } else {   // enough workgroups for two per compute unit, splits of at least 256 rows
+    } else {   // about four workgroups per compute unit, splits of at least 128 rows
         splits = 1;
-        while (tiles * splits < 2 * s.cus && K % (2 * splits) == 0 && K / (2 * splits) >= 256) splits *= 2;
+        while (tiles * splits < 4 * s.cus && K % (2 * splits) == 0 && K / (2 * splits) >= 128) splits *= 2;
     }
     const int rows = K / splits;
-    TORCH_CHECK(rows <= MAX_ROWS && (size_t)splits * N <= SCRATCH_FLOATS && (size_t)tiles <= MAX_TILES,
+    TORCH_CHECK(rows <= MAX_ROWS && (size_t)splits * N <= SCRATCH_FLOATS,
                 "projection too large for the row-skip scratch");
     TORCH_CHECK(!(gate && residual.has_value()), "gate and residual are exclusive");
     if (residual) TORCH_CHECK(residual->numel() == N && residual->is_contiguous() &&
@@ -259,19 +310,30 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
                               "invalid residual");
 
     auto xc = x.reshape({K}).contiguous();
-    auto y = torch::empty({1, 1, gate ? N / 2 : N}, x.options().dtype(torch::kHalf));
-    const size_t shared = (size_t)WAVES * tile_n * sizeof(float) + (size_t)rows * (sizeof(float) + sizeof(unsigned short));
+    const int n_out = gate ? N / 2 : N;
+    auto y = torch::empty({1, 1, n_out}, x.options().dtype(torch::kHalf));
     const int mode = gate ? GATE : residual ? RESIDUAL : PLAIN;
-    auto yp = reinterpret_cast<half *>(y.data_ptr<at::Half>());
-    auto xp = reinterpret_cast<const half *>(xc.data_ptr<at::Half>());
-    auto sp = reinterpret_cast<const half *>(scales.data_ptr<at::Half>());
-    auto rp = residual ? reinterpret_cast<const half *>(residual->data_ptr<at::Half>()) : nullptr;
-    const dim3 grid(tiles, splits);
-    if (tile_bytes == 64)
-        launch<64>(mode, grid, shared, stream, yp, xp, weights.data_ptr<uint8_t>(), sp, (float)threshold, N, rows, s, rp);
-    else
-        launch<128>(mode, grid, shared, stream, yp, xp, weights.data_ptr<uint8_t>(), sp, (float)threshold, N, rows, s, rp);
+    const Launch l{dim3(tiles, splits),
+                   (size_t)WAVES * tile * 2 * sizeof(float) + (size_t)rows * (sizeof(float) + sizeof(unsigned short)),
+                   stream_, s.partials, reinterpret_cast<const half *>(xc.data_ptr<at::Half>()),
+                   weights.data_ptr<uint8_t>(), reinterpret_cast<const half *>(scales.data_ptr<at::Half>()),
+                   (float)threshold, K, N, rows, reinterpret_cast<half *>(y.data_ptr<at::Half>()),
+                   residual ? reinterpret_cast<const half *>(residual->data_ptr<at::Half>()) : nullptr};
+    if (mode == GATE) stream_tile<GATE>(tile, l);
+    else if (mode == RESIDUAL) stream_tile<RESIDUAL>(tile, l);
+    else stream_tile<PLAIN>(tile, l);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (splits > 1) {
+        const int blocks = (n_out + 255) / 256;
+        if (mode == GATE) {
+            finish<GATE><<<blocks, 256, 0, stream_>>>(l.y, s.partials, splits, N, nullptr);
+        } else if (mode == RESIDUAL) {
+            finish<RESIDUAL><<<blocks, 256, 0, stream_>>>(l.y, s.partials, splits, N, l.residual);
+        } else {
+            finish<PLAIN><<<blocks, 256, 0, stream_>>>(l.y, s.partials, splits, N, nullptr);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     return y;
 }
 
@@ -279,10 +341,12 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // Drop-in for the fused Mistral MLP (mistral_decode.install_mlp): same call shape
-    // as the tiled extension, weights stay in the [K, N/2] layout quantize produces.
+    // as the tiled extension; ext_build.prepare_weights calls pack_weights once.
     m.attr("fused_mistral_mlp") = true;
+    m.def("pack_weights", &pack_weights, "Tile-major layout for row skipping, once before decode",
+          pybind11::arg("weights"), pybind11::arg("tile_bytes") = 128);
     m.def("sparse_int4_gemv", &gemv, "row-skipping sparse int4 GEMV (B=1)",
           pybind11::arg("x"), pybind11::arg("weights"), pybind11::arg("scales"),
           pybind11::arg("threshold"), pybind11::arg("residual") = std::nullopt,
-          pybind11::arg("gate") = false, pybind11::arg("split_rows") = 0, pybind11::arg("tile_bytes") = 64);
+          pybind11::arg("gate") = false, pybind11::arg("split_rows") = 0);
 }

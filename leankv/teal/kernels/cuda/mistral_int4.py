@@ -29,6 +29,8 @@ def install_int4(model, ext, tget, blockk, fused_decode, mlp_ext=None):
     def install_single(mod, tv):
         Wp, Sc = quantize_int4(mod.weight); w = mod.weight.data
         mod.forward = lambda x, Wp=Wp, Sc=Sc, w=w, tv=tv: ext.sparse_int4_gemv(x, Wp, Sc, tv) if dec(x) else F.linear(x, w)
+        # decode only: projection plus residual, added in the kernel epilogue
+        mod._leankv_residual = lambda x, residual, Wp=Wp, Sc=Sc, tv=tv: ext.sparse_int4_gemv(x, Wp, Sc, tv, residual)
 
     for i, layer in enumerate(model.model.layers):
         at, mlp = layer.self_attn, layer.mlp

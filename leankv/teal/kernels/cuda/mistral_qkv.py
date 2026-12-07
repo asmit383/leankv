@@ -15,9 +15,12 @@ def install_qkv(attn, quantize, ext, threshold, fuse_rotary=False):
     qw, kw = (pair_rows(q.weight), pair_rows(k.weight)) if fuse_rotary else (q.weight, k.weight)
     weights, scales = quantize(torch.cat((qw, kw, v.weight)))
     if fuse_rotary:
-        def rotate(x, cos, sin, positions, slots, keys, values):
-            return ext.qkv_rope(x, weights, scales, threshold, cos, sin, positions, slots, keys, values)
+        def rotate(x, cos, sin, positions, slots, keys, values, norm=None):
+            # norm: the layer's input RMSNorm, applied inside the projection to un-normalized x
+            extra = {"norm": norm.weight, "eps": norm.variance_epsilon} if norm is not None else {}
+            return ext.qkv_rope(x, weights, scales, threshold, cos, sin, positions, slots, keys, values, **extra)
         attn._leankv_qkv = rotate
+        attn._leankv_qkv_norm = getattr(ext, "fused_rms_norm", False)
 
     q_original, k_original, v_original = q.forward, k.forward, v.forward
     sizes = (q.out_features, k.out_features, v.out_features)

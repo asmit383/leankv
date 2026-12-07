@@ -54,10 +54,60 @@ __device__ void store_rope(half* query, int col, half a, half b, const Rotary& r
 }
 
 
+// RMSNorm of the NORM_K inputs into shared memory, done once by every workgroup that
+// needs it, so no separate RMSNorm launch: sum of squares, 1 / sqrt(mean + eps)
+// rounded to fp32 once (as PyTorch and the RMSNorm kernel do), then
+// fp16(fp16(x * inv) * weight) per input, as LlamaRMSNorm rounds it.
+constexpr int NORM_K = 4096;
+template<int threads>
+__device__ void rms_normalize(half* out, const half* x, const half* weight, float eps) {
+    constexpr int chunks = NORM_K / 8 / threads;   // 16-byte chunks per thread
+    __shared__ float waves[threads / 64];
+    uint4 raw[chunks];
+    float sum = 0.f;
+    #pragma unroll
+    for (int c = 0; c < chunks; ++c) {
+        raw[c] = reinterpret_cast<const uint4*>(x)[threadIdx.x + c * threads];
+        const half2* h = reinterpret_cast<const half2*>(&raw[c]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h[j]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+    }
+    #pragma unroll
+    for (int offset = 32; offset > 0; offset /= 2) sum += __shfl_xor(sum, offset, 64);
+    if (threadIdx.x % 64 == 0) waves[threadIdx.x / 64] = sum;
+    __syncthreads();
+    sum = 0.f;
+    #pragma unroll
+    for (int w = 0; w < threads / 64; ++w) sum += waves[w];
+    const float inv = static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / NORM_K) + eps)));
+    #pragma unroll
+    for (int c = 0; c < chunks; ++c) {
+        const uint4 wraw = reinterpret_cast<const uint4*>(weight)[threadIdx.x + c * threads];
+        const half* xv = reinterpret_cast<const half*>(&raw[c]);
+        const half* wv = reinterpret_cast<const half*>(&wraw);
+        uint4 result;
+        half* rv = reinterpret_cast<half*>(&result);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float scaled = __half2float(xv[j]) * inv;
+            asm volatile("" : "+v"(scaled));
+            rv[j] = __float2half(__half2float(__float2half(scaled)) * __half2float(wv[j]));
+        }
+        reinterpret_cast<uint4*>(out)[threadIdx.x + c * threads] = result;
+    }
+    __syncthreads();
+}
+
+// Norm: x is the un-normalized hidden state (NORM_K wide); each workgroup applies the
+// layer's RMSNorm (norm_weight, eps) into shared memory first and reads its inputs there.
 template<int Outputs, bool AddResidual = false, bool Gate = false,
-         int FixedSplits = 0, int columns = 4, int threads = 256, bool Rotate = false>
+         int FixedSplits = 0, int columns = 4, int threads = 256, bool Rotate = false, bool Norm = false>
 __global__ void project(half* y, const half* x, const uint8_t* weights,
-                        const half* scales, float threshold, int n, int runtime_splits, const half* residual, Rotary rope = {}) {
+                        const half* scales, float threshold, int n, int runtime_splits, const half* residual,
+                        Rotary rope = {}, const half* norm_weight = nullptr, float eps = 0.f) {
     const int splits = FixedSplits ? FixedSplits : runtime_splits;
     constexpr int pack = 32 / Outputs;  // input rows in one 16-byte load
     using Word = typename std::conditional<Outputs == 2, uint8_t, uint16_t>::type;
@@ -66,7 +116,11 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
     const int row = threadIdx.x / columns;
     const int col = (blockIdx.x * columns + lane_col) * Outputs;
     extern __shared__ float partials[];
-
+    if constexpr (Norm) {
+        __shared__ __attribute__((aligned(16))) half normalized[NORM_K];
+        rms_normalize<threads>(normalized, x, norm_weight, eps);
+        x = normalized;
+    }
     for (int split = row; split < splits; split += threads / columns) {
         float scale[Outputs], acc[Outputs] = {};
         #pragma unroll
@@ -152,25 +206,34 @@ torch::Tensor pack_weights(torch::Tensor w) {
                       columns, outputs / 2}).permute({3, 1, 0, 4, 2, 5}).contiguous();
 }
 
-template<int Outputs, bool AddResidual = false, bool Gate = false>
+template<int Outputs, bool AddResidual = false, bool Gate = false, bool Norm = false>
 void launch(int tiles, int splits, int columns, bool specialized, cudaStream_t stream,
             half* dst, const half* src, const uint8_t* weights, const half* scales,
-            float threshold, int n, const half* residual) {
+            float threshold, int n, const half* residual, const half* norm = nullptr, float eps = 0.f) {
     const size_t shared = (size_t)splits * columns * Outputs * sizeof(float);
     if (specialized && splits == 224) {
-        project<Outputs, AddResidual, Gate, 224, 8, 512><<<tiles, 512, shared, stream>>>(
-            dst, src, weights, scales, threshold, n, splits, residual);
+        project<Outputs, AddResidual, Gate, 224, 8, 512, false, Norm><<<tiles, 512, shared, stream>>>(
+            dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
     } else if (specialized) {
-        project<Outputs, AddResidual, Gate, 64><<<tiles, 256, shared, stream>>>(
-            dst, src, weights, scales, threshold, n, splits, residual);
+        project<Outputs, AddResidual, Gate, 64, 4, 256, false, Norm><<<tiles, 256, shared, stream>>>(
+            dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
     } else {
-        project<Outputs, AddResidual, Gate><<<tiles, 256, shared, stream>>>(
-            dst, src, weights, scales, threshold, n, splits, residual);
+        project<Outputs, AddResidual, Gate, 0, 4, 256, false, Norm><<<tiles, 256, shared, stream>>>(
+            dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
     }
 }
 
+const half* norm_weight(const std::optional<torch::Tensor>& norm, const torch::Tensor& x) {
+    if (!norm) return nullptr;
+    TORCH_CHECK(norm->device() == x.device() && norm->scalar_type() == torch::kHalf && norm->is_contiguous() &&
+                norm->numel() == x.numel() && reinterpret_cast<uintptr_t>(norm->data_ptr()) % 16 == 0,
+                "invalid RMSNorm weight");
+    return reinterpret_cast<const half*>(norm->data_ptr<at::Half>());
+}
+
 torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales, double threshold,
-                   std::optional<torch::Tensor> residual = std::nullopt, bool gate = false) {
+                   std::optional<torch::Tensor> residual = std::nullopt, bool gate = false,
+                   std::optional<torch::Tensor> norm = std::nullopt, double eps = 1e-5) {
     TORCH_CHECK(x.is_cuda() && x.device() == weights.device() && x.device() == scales.device(),
                 "expected input, packed weights and scales on the same GPU");
     const c10::cuda::CUDAGuard guard(x.device());
@@ -192,8 +255,10 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
     const size_t shared = (size_t)splits * columns * outputs * sizeof(float);
     TORCH_CHECK(shared <= 65536, "projection exceeds 64 KiB of workgroup shared memory");
     auto input = x.contiguous();
-    if ((gate || residual.has_value()) && reinterpret_cast<uintptr_t>(input.data_ptr()) % 16)
+    if ((gate || residual.has_value() || norm.has_value()) && reinterpret_cast<uintptr_t>(input.data_ptr()) % 16)
         input = input.clone();
+    const half* nw = norm_weight(norm, input);
+    TORCH_CHECK(!nw || (gate && k == NORM_K), "a fused RMSNorm is supported on the 4096-wide gate/up projection");
     auto y = torch::empty({1, 1, gate ? n/2 : n}, x.options().dtype(torch::kHalf));
     auto dst = reinterpret_cast<half*>(y.data_ptr<at::Half>());
     auto src = reinterpret_cast<const half*>(input.data_ptr<at::Half>());
@@ -203,7 +268,9 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
     const int tiles = weights.size(0);
     if (gate) {
         TORCH_CHECK(outputs == 4 && !residual, "expected interleaved gate/up weights");
-        launch<4, false, true>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n, nullptr);
+        if (nw) launch<4, false, true, true>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n,
+                                             nullptr, nw, (float)eps);
+        else launch<4, false, true>(tiles, splits, columns, specialized, stream, dst, src, w, sc, threshold, n, nullptr);
     } else if (residual) {
         TORCH_CHECK(outputs == 2 && residual->sizes() == y.sizes() && residual->device() == x.device()
                     && residual->is_contiguous(), "invalid residual for output tile");
@@ -220,7 +287,8 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
 
 torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double threshold,
                   torch::Tensor cos, torch::Tensor sin, torch::Tensor position, torch::Tensor slot,
-                  torch::Tensor keys, torch::Tensor values) {
+                  torch::Tensor keys, torch::Tensor values,
+                  std::optional<torch::Tensor> norm = std::nullopt, double eps = 1e-5) {
     TORCH_CHECK(BLOCK_K == 64 && x.is_cuda() && x.is_contiguous() && x.numel()==4096 &&
         w.sizes()==at::IntArrayRef({768,4,64,4,16,1}) && w.scalar_type()==torch::kInt8 &&
         scales.sizes()==at::IntArrayRef({32,6144}) && keys.dim()==4 && keys.size(0)==1 &&
@@ -231,15 +299,24 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
         TORCH_CHECK(tensor.device()==x.device() && tensor.is_contiguous(),"invalid QKV device or strides");
     c10::cuda::CUDAGuard guard(x.device());
     auto y = torch::empty_like(x);
+    const half* nw = norm_weight(norm, x);
+    TORCH_CHECK(!nw || reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "fused RMSNorm needs a 16-byte aligned input");
     Rotary rope{reinterpret_cast<const half*>(cos.data_ptr<at::Half>()),
                 reinterpret_cast<const half*>(sin.data_ptr<at::Half>()),
                 position.data_ptr<int64_t>(),slot.data_ptr<int64_t>(),
                 reinterpret_cast<half*>(keys.data_ptr<at::Half>()),
                 reinterpret_cast<half*>(values.data_ptr<at::Half>()),static_cast<int>(keys.size(2))};
-    project<2,false,false,64,4,256,true><<<768,256,2048,at::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<half*>(y.data_ptr<at::Half>()),reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
-        static_cast<const uint8_t*>(w.const_data_ptr()),reinterpret_cast<const half*>(scales.data_ptr<at::Half>()),
-        threshold,6144,64,nullptr,rope);
+    auto dst = reinterpret_cast<half*>(y.data_ptr<at::Half>());
+    auto src = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+    auto wp = static_cast<const uint8_t*>(w.const_data_ptr());
+    auto sp = reinterpret_cast<const half*>(scales.data_ptr<at::Half>());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (nw) {
+        project<2,false,false,64,4,256,true,true><<<768,256,2048,stream>>>(
+            dst, src, wp, sp, threshold, 6144, 64, nullptr, rope, nw, (float)eps);
+    } else {
+        project<2,false,false,64,4,256,true><<<768,256,2048,stream>>>(dst, src, wp, sp, threshold, 6144, 64, nullptr, rope);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }
@@ -248,9 +325,14 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("fused_mistral_mlp") = true;
-    m.def("qkv_rope", &qkv);
+    // norm: the layer's RMSNorm weight; x is then the un-normalized hidden state.
+    m.attr("fused_rms_norm") = true;
+    m.def("qkv_rope", &qkv, pybind11::arg("x"), pybind11::arg("weights"), pybind11::arg("scales"),
+          pybind11::arg("threshold"), pybind11::arg("cos"), pybind11::arg("sin"), pybind11::arg("position"),
+          pybind11::arg("slot"), pybind11::arg("keys"), pybind11::arg("values"),
+          pybind11::arg("norm") = std::nullopt, pybind11::arg("eps") = 1e-5);
     m.def("pack_weights", &pack_weights, "Tile packed int4 weights once before decode");
     m.def("sparse_int4_gemv", &gemv, pybind11::arg("x"), pybind11::arg("weights"),
           pybind11::arg("scales"), pybind11::arg("threshold"), pybind11::arg("residual") = std::nullopt,
-          pybind11::arg("gate") = false);
+          pybind11::arg("gate") = false, pybind11::arg("norm") = std::nullopt, pybind11::arg("eps") = 1e-5);
 }

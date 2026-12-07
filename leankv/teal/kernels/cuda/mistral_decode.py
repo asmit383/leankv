@@ -35,22 +35,32 @@ def _rotate_and_store(Q, K, V, Q_OUT, K_CACHE, V_CACHE, COS, SIN, POS, SLOT,
         tl.store(V_CACHE + dst, tl.load(V + kv_head * WIDTH + d))
 
 
-def _wrap_attention(attn, cos, sin):
+def _wrap_attention(attn, cos, sin, decode_attention=None):
     original = attn.forward
 
     def forward(self, hidden_states, attention_mask=None, position_ids=None,
                 past_key_value=None, output_attentions=False, use_cache=False,
                 cache_position=None, **kwargs):
+        # leankv_norm: hidden_states is un-normalized; the QKV projection applies this
+        # RMSNorm and the returned output already includes the residual hidden_states.
+        fused_norm = kwargs.pop("leankv_norm", None)
         static = type(past_key_value) is StaticCache
         keys = past_key_value.key_cache[self.layer_idx] if static else None
         if (hidden_states.shape[:2] != (1, 1) or not static
                 or keys.shape[0] != 1 or keys.size(2) > cos.size(1) or not keys.is_contiguous()
                 or (attention_mask is not None and attention_mask.shape[1] != 1)
                 or output_attentions or position_ids is None or cache_position is None):
-            return original(hidden_states, attention_mask, position_ids, past_key_value,
-                            output_attentions, use_cache, cache_position, **kwargs)
+            if fused_norm is None:
+                return original(hidden_states, attention_mask, position_ids, past_key_value,
+                                output_attentions, use_cache, cache_position, **kwargs)
+            out = original(fused_norm(hidden_states), attention_mask, position_ids, past_key_value,
+                           output_attentions, use_cache, cache_position, **kwargs)
+            return (out[0] + hidden_states,) + tuple(out[1:])
         values = past_key_value.value_cache[self.layer_idx]
-        if hasattr(self, "_leankv_qkv"):
+        if fused_norm is not None:
+            query = self._leankv_qkv(hidden_states, cos, sin, position_ids, cache_position, keys, values,
+                                     norm=fused_norm)
+        elif hasattr(self, "_leankv_qkv"):
             query = self._leankv_qkv(hidden_states, cos, sin, position_ids, cache_position, keys, values)
         else:
             q = self.q_proj(hidden_states)
@@ -60,14 +70,20 @@ def _wrap_attention(attn, cos, sin):
             _rotate_and_store[(self.num_heads + self.num_key_value_heads,)](
                 q, k, v, query, keys, values, cos, sin, position_ids, cache_position,
                 self.num_heads, self.head_dim, keys.size(2), num_warps=1, enable_fp_fusion=False)
-        mask = attention_mask[..., :keys.size(2)] if attention_mask is not None else None
-        # Give each KV head its own batch entry so the query groups can share
-        # the cache through zero-stride views during single-token attention.
-        groups = self.num_key_value_groups
-        output = F.scaled_dot_product_attention(
-            query.view(self.num_key_value_heads, groups, 1, self.head_dim),
-            keys[0, :, None].expand(-1, groups, -1, -1),
-            values[0, :, None].expand(-1, groups, -1, -1), attn_mask=mask)
+        if decode_attention is not None and attention_mask is not None:
+            # Static-cache causal mask: positions 0..cache_position are visible.
+            output = decode_attention(query.contiguous(), keys, values, cache_position)
+        else:
+            mask = attention_mask[..., :keys.size(2)] if attention_mask is not None else None
+            # Give each KV head its own batch entry so the query groups can share
+            # the cache through zero-stride views during single-token attention.
+            groups = self.num_key_value_groups
+            output = F.scaled_dot_product_attention(
+                query.view(self.num_key_value_heads, groups, 1, self.head_dim),
+                keys[0, :, None].expand(-1, groups, -1, -1),
+                values[0, :, None].expand(-1, groups, -1, -1), attn_mask=mask)
+        if fused_norm is not None:
+            return self.o_proj._leankv_residual(output.reshape(1, 1, -1), hidden_states), None, past_key_value
         return self.o_proj(output.reshape(1, 1, -1)), None, past_key_value
 
     attn.forward = MethodType(forward, attn)
@@ -82,8 +98,10 @@ def install_mlp(mlp, quantize, ext, gate_threshold, down_threshold):
     down, down_scale = quantize(mlp.down_proj.weight)
     original = mlp.forward
 
-    def decode(x, residual=None):
-        activated = ext.sparse_int4_gemv(x, gate, gate_scale, gate_threshold, gate=True)
+    def decode(x, residual=None, norm=None):
+        # norm: x is un-normalized and the gate/up kernel applies this RMSNorm itself
+        extra = {"norm": norm.weight, "eps": norm.variance_epsilon} if norm is not None else {}
+        activated = ext.sparse_int4_gemv(x, gate, gate_scale, gate_threshold, gate=True, **extra)
         return ext.sparse_int4_gemv(activated, down, down_scale, down_threshold, residual)
 
     def forward(x):
@@ -91,10 +109,13 @@ def install_mlp(mlp, quantize, ext, gate_threshold, down_threshold):
 
     mlp.forward = forward
     mlp._leankv_decode = decode
+    mlp._leankv_fused_norm = getattr(ext, "fused_rms_norm", False)
     return True
 
 
-def _wrap_layer(layer, add_rms):
+def _wrap_layer(layer, add_rms, fused_norms):
+    """fused_norms: both RMSNorms run inside the following projections (QKV, gate/up),
+    and o_proj adds the residual, so the layer launches no separate norm kernel."""
     original = layer.forward
     norm = layer.post_attention_layernorm
 
@@ -103,6 +124,13 @@ def _wrap_layer(layer, add_rms):
         if hidden_states.shape != (1, 1, 4096) or type(past_key_value) is not StaticCache or output_attentions:
             return original(hidden_states, attention_mask, position_ids, past_key_value,
                             output_attentions, use_cache, cache_position, **kwargs)
+        if fused_norms:
+            residual, _, cache = layer.self_attn(
+                hidden_states, attention_mask=attention_mask, position_ids=position_ids,
+                past_key_value=past_key_value, use_cache=use_cache, cache_position=cache_position,
+                leankv_norm=layer.input_layernorm, **kwargs)
+            output = layer.mlp._leankv_decode(residual, residual, norm=norm)
+            return (output, cache) if use_cache else (output,)
         attn, _, cache = layer.self_attn(
             layer.input_layernorm(hidden_states), attention_mask=attention_mask, position_ids=position_ids,
             past_key_value=past_key_value, use_cache=use_cache, cache_position=cache_position, **kwargs)
@@ -125,7 +153,7 @@ def _wrap_norm(norm, kernel):
 
 
 @torch.no_grad()
-def install_decode_ops(model, capacity):
+def install_decode_ops(model, capacity, fuse_norms=True):
     layers = model.model.layers
     first = layers[0].self_attn
     weight = model.model.norm.weight
@@ -136,17 +164,21 @@ def install_decode_ops(model, capacity):
     positions = torch.arange(capacity, device=weight.device).unsqueeze(0)
     cos, sin = first.rotary_emb(weight, positions)
     cos, sin = cos.contiguous(), sin.contiguous()
+    from ext_build import load_ext
+    attend = load_ext("decode_attention").decode_attention if first.head_dim == 128 else None
     for layer in layers:
-        _wrap_attention(layer.self_attn, cos, sin)
+        _wrap_attention(layer.self_attn, cos, sin, attend)
     # The fp32 reduction order in this kernel matches the ROCm 2.9.1 torch build.
     arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
     if arch == "gfx950" and weight.numel() == 4096 and torch.__version__.split("+")[0] == "2.9.1":
-        from ext_build import load_ext
         norm_ext = load_ext("mistral_rmsnorm_gfx950")
         rms = norm_ext.rms
         for layer in layers:
             if hasattr(layer.mlp, "_leankv_decode"):
-                _wrap_layer(layer, norm_ext.add_rms)
+                attn = layer.self_attn
+                fused = (fuse_norms and getattr(attn, "_leankv_qkv_norm", False)
+                         and hasattr(attn.o_proj, "_leankv_residual") and layer.mlp._leankv_fused_norm)
+                _wrap_layer(layer, norm_ext.add_rms, fused)
             _wrap_norm(layer.input_layernorm, rms)
             _wrap_norm(layer.post_attention_layernorm, rms)
         _wrap_norm(model.model.norm, rms)

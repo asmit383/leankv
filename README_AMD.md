@@ -1,6 +1,6 @@
 # LeanKV on AMD Instinct MI350X
 
-On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. On the same graph and static cache, FP16 runs at **93.5 tokens/s** and unpruned int4 at **334.1**, so the like-for-like speedup is 3.57x and none of it comes from sparsity ([details](#comparing-sparsity-with-graphed-fp16)). Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
+On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. On the same graph and static cache, FP16 runs at **93.5 tokens/s** and unpruned int4 at **334.1**, so the like-for-like speedup is 3.57x and none of it comes from sparsity ([details](#comparing-sparsity-with-graphed-fp16)). A single-token attention kernel and RMSNorm fused into the projections then took unpruned int4 to **415.8 tokens/s** on the same harness ([details](#decode-beyond-the-projections)). Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
 
 ## What was timed
 
@@ -195,20 +195,55 @@ End-to-end on the same graph (batch 1, 128-token prompts), v2 reaches **141.1 to
 
 The 64- and 128-byte row segments only reach ~0.5 TB/s against ~2.3 TB/s for the tiled kernel, so the wider 16-byte loads did not recover the first prototype's 512-byte segment efficiency. The last-arrival ticket also hurts: the final split of each output tile sums every partial serially, and that cost grows with the split count. With a 512-byte tile, 8 splits take 77.5 µs, 16 take 102.8 and 32 take 172.4, whereas the v1 prototype's separate finish kernel (one thread per output) stays at 36.8–40.2 µs. v2's best wide-tile configuration is still about 2x v1 and 3x tiled.
 
-The next design should keep v1's streaming shape — one 512-byte row per wave, 8-byte load per lane, 128 rows per split — and replace the ticket with a parallel finish kernel (or v1's atomics), rather than fusing the finish into the last arriving block. Raw logs, the experiments and the full diagnosis are in `leankv/teal/kernels/cuda/logs_amd/rowskip_v2_mi350x/SUMMARY.md` (local measurement artifacts, ignored by git like the other `logs_amd` files).
+### Third version: tile-major weights, parallel finish
 
-To time it against the tiled kernel and in the full model:
+v3 changes the weight layout instead of the load width. `pack_weights` stores each output tile tile-major (`[N/(2·TILE), K, TILE]` bytes), so a workgroup's rows for its tile are adjacent. With no pruning it streams one contiguous block, the same access shape as the tiled kernel; with pruning each skipped row is one TILE-byte segment it never reads. Split partials are plain stores, and a separate finish kernel (one thread per output, partial loads batched eight at a time, split order kept) applies the FP16 epilogue. With a single split the workgroup applies the epilogue itself and finish is skipped.
+
+`test_rowskip.py` passes on MI350X for all four tile widths (64–512 bytes), explicit and automatic splits, a single split, all three epilogues, repeated calls (bitwise identical) and graph replay. `bench_rowskip.py` on the real 32-layer weights and decode-position activations:
+
+| µs per layer-projection | No pruning | 40% | 50% |
+|---|---:|---:|---:|
+| Gate/up, tiled | 25.5 | 25.2 | 25.2 |
+| Gate/up, v2 (64B) | 118.0 | 108.4 | 92.2 |
+| Gate/up, v3 256B tile, 512-row split | 32.8 | 27.5 | 25.6 |
+| Down, tiled | 17.0 | 17.0 | 17.0 |
+| Down, v2 (64B) | 53.9 | 46.9 | 45.4 |
+| Down, v3 128B tile, 256-row split | 24.4 | 20.8 | 20.8 |
+
+v3 is 3.6x faster than v2 on gate/up and 2.2x on down, and pruning now turns into time (gate/up 32.8 → 25.6 µs at 50%). It still does not beat the tiled kernel: it ties on gate/up at 50% and is 3.8 µs behind on down. On synthetic weights with exactly 50% of rows active at random, the 256B tile with 256-row splits measured 23.9 µs on gate/up and 19.0 µs on down.
+
+The rest of the gap is fixed cost, not bytes. With every row pruned, so no weight is read, v3 still takes about 10 µs on gate/up and 11–14 µs on down. A trace of one gate/up call puts the finish kernel at 4.7 µs and the row-streaming kernel at 6.8 µs with nothing to stream; an empty kernel inside a graph costs about 3 µs on this GPU. Two alternatives were measured and dropped:
+
+- **Last-arriving-workgroup reduction** (one launch): it needs agent-scope release/acquire fences around the ticket so other XCDs' partials are visible, and measured 2–5x slower than the separate finish kernel (gate/up 69.5 vs 31.6 µs with a 256B tile).
+- **A single split** (no finish kernel): too few workgroups to fill 256 compute units (gate/up 56.8 µs with a 64B tile, 122 µs with 256B).
 
 ```bash
 cd leankv/teal/kernels/cuda
 export PYTORCH_ROCM_ARCH=gfx950
 python test_rowskip.py
-python bench_rowskip.py --variants 64:0 128:0
+python bench_rowskip.py --variants 128:256 256:256 256:512
 python -u bench_sparsity_ablation.py --windows 128 --repeats 4 \
   --modes int4 int4_40 int4_50 rowskip rowskip_40 rowskip_50 | tee logs_amd/rowskip_ablation.jsonl
 ```
 
 The `rowskip*` modes run gate/up and down on the row-skip kernel and everything else on the tiled kernel, with the same thresholds, so perplexity should match the tiled modes and only latency should move.
+
+## Decode beyond the projections
+
+A kernel trace of one unpruned int4 decode token (rocprofv3, 15 graph replays) showed 235 kernels per token and 3.03 ms of kernel time, of which the projections were 1.85 ms. Two non-projection costs stood out: `F.scaled_dot_product_attention` ran a general flash-attention kernel at 20.4 µs per layer for one query row, and 65 RMSNorm launches cost 6.1 µs each, almost all of it launch overhead.
+
+- **`decode_attention.cu`**: one workgroup per query head over the static cache. Each thread scores whole key rows with 16-byte loads, the softmax uses wave shuffles, and 32 lanes cover each value row with 8-byte loads. Only positions up to `cache_position` are read, which is the static cache's causal mask. `test_decode_attention.py` matches FP32 SDPA to 9.6e-4 at every position from 0 to 255 and under graph replay; in a graph it takes 7.4 µs per call against 18.0 µs for SDPA.
+- **RMSNorm inside the projections**: the QKV-with-rotary and gate/up kernels take the un-normalized hidden state and the norm weight. Each workgroup computes the sum of squares and writes the normalized 4096 inputs into shared memory once, with the same roundings as the RMSNorm kernel, and `o_proj` adds the attention residual in its epilogue. A layer now launches no norm kernel. An earlier version recomputed the normalization per loaded input in registers, and every gate/up workgroup's extra arithmetic made the token slower (362.1 tokens/s).
+
+Measured with `bench_sparsity_ablation.py --windows 16 --repeats 3` on the same two prompts (median of 6 trials, spread under 0.01 ms). Each run checks that graph decode produces the same tokens as eager static-cache decode.
+
+| Decode path | Int4 tok/s | Int4 + 50% tok/s |
+|---|---:|---:|
+| Tiled projections, SDPA, RMSNorm kernels | 334.3 | 334.6 |
+| + `decode_attention` | 379.2 | 380.2 |
+| + RMSNorm in QKV and gate/up, residual in `o_proj` | **415.8** | **416.3** |
+
+That is 2.405 ms per token, 24% faster than 334.3. The trace now shows 171 kernels and 2.40 ms of kernel time per token: gate/up 838 µs, down 574, QKV 375, `o_proj` 249, attention 235, `lm_head` 62 and argmax 18. Perplexity on these 16 validation windows (3,955 scored tokens) is 10.613 unpruned and 12.239 at 50%; the fused-norm path moved them by less than 0.02 from the attention-only path (10.614 and 12.252). They are not comparable to the 128-window table above, which scores a different set of windows.
 
 ## Repository config sweep
 

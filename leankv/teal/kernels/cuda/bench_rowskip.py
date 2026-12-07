@@ -7,9 +7,10 @@ for all 32 layers with their own weights (1.9 GB of gate/up, more than the
 Infinity Cache), so it measures HBM traffic, not cache hits. Gate/up runs with the
 fused SiLU*up epilogue and down with the residual add, as in the decode path.
 
-    python bench_rowskip.py [--variants 64:0 128:0 64:1024] [--tokens 40 200 450]
+    python bench_rowskip.py [--variants 128:0 256:0 128:512] [--tokens 40 200 450]
 
-A variant is tile_bytes:split_rows (split_rows 0 = automatic).
+A variant is tile_bytes:split_rows (split_rows 0 = automatic). Row-skip weights are
+packed tile-major once per tile width.
 """
 import argparse
 import json
@@ -25,7 +26,7 @@ from ext_build import load_ext, prepare_weights  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="mistralai/Mistral-7B-v0.3")
-ap.add_argument("--variants", nargs="+", default=["64:0", "128:0"])
+ap.add_argument("--variants", nargs="+", default=["128:0", "256:0"])
 ap.add_argument("--tokens", type=int, nargs="+", default=[40, 200, 450])
 ap.add_argument("--replays", type=int, default=30)
 args = ap.parse_args()
@@ -69,13 +70,19 @@ def main():
 
     tiled = load_ext("sparse_int4_ext_wave64_direct", 64)
     rowskip = load_ext("sparse_int4_rowskip")
+    variants = [("tiled", None)] + [("rowskip", tuple(int(v) for v in s.split(":"))) for s in args.variants]
+    tile_widths = sorted({cfg[0] for kernel, cfg in variants if cfg})
     W = []
     for layer in model.model.layers:
         mlp = layer.mlp
-        gu, gu_s = quantize(torch.stack((mlp.gate_proj.weight, mlp.up_proj.weight), 1).flatten(0, 1))
-        dn, dn_s = quantize(mlp.down_proj.weight)
-        W.append({"gateup": (gu.cuda(), prepare_weights(tiled, gu.cuda()), gu_s.cuda()),
-                  "down": (dn.cuda(), prepare_weights(tiled, dn.cuda()), dn_s.cuda())})
+        entry = {}
+        for kind, weight in (("gateup", torch.stack((mlp.gate_proj.weight, mlp.up_proj.weight), 1).flatten(0, 1)),
+                             ("down", mlp.down_proj.weight)):
+            raw, scale = quantize(weight)
+            raw, scale = raw.cuda(), scale.cuda()
+            entry[kind] = (raw, prepare_weights(tiled, raw), scale,
+                           {tile: rowskip.pack_weights(raw, tile) for tile in tile_widths})
+        W.append(entry)
     del model
     torch.cuda.empty_cache()
     residual = torch.randn(1, 1, 4096, device="cuda").half()
@@ -86,15 +93,13 @@ def main():
     def thr(level, i, kind):
         return 0.0 if TH[level] is None else TH[level][f"{i}_{kind}"]
 
-    variants = [("tiled", None)] + [("rowskip", tuple(int(v) for v in s.split(":"))) for s in args.variants]
-
     def call(kernel, cfg, kind, i, x, t):
-        raw, packed, s = W[i][kind]
+        _, packed, s, rows = W[i][kind]
         gate = kind == "gateup"
         res = None if gate else residual
         if kernel == "tiled":
             return tiled.sparse_int4_gemv(x, packed, s, t, res, gate)
-        return rowskip.sparse_int4_gemv(x, raw, s, t, res, gate, cfg[1], cfg[0])
+        return rowskip.sparse_int4_gemv(x, rows[cfg[0]], s, t, res, gate, cfg[1])
 
     def name(kernel, cfg):
         return kernel if cfg is None else f"rowskip {cfg[0]}B/{cfg[1] or 'auto'}"
@@ -107,7 +112,7 @@ def main():
             for i in (0, 15, 31):
                 x = acts[(i, kind)][1].view(1, 1, -1).contiguous()
                 t = thr("50%", i, kind)
-                raw, _, s = W[i][kind]
+                raw, _, s, _ = W[i][kind]
                 ref = (x.float().flatten() * (x.float().abs().flatten() > t)) @ dequant(raw, s)
                 ref = F.silu(ref[0::2]) * ref[1::2] if kind == "gateup" else ref + residual.float().flatten()
                 out = call(kernel, cfg, kind, i, x, t).float().flatten()
