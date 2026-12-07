@@ -334,6 +334,136 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
     }
 }
 
+// W4A8 projection with `Waves` waves per output tile and Splits / (16 * Waves) splits per
+// thread: each thread issues the loads of all its splits up front, reduces the 16 split
+// rows of its wave with lane shuffles and the waves meet in a few words of shared memory,
+// so the tile needs no partials array and a single barrier. Same packed weights and
+// arithmetic as project's FixedSplits path (see there), same epilogues.
+// Norm: RMSNorm over the 4096 inputs inside the kernel; each input is normalized by
+// exactly one thread with rms_normalize's roundings, after one barrier for the sum of
+// squares. (Quantizing x * norm_weight and scaling outputs by 1 / rms afterwards skips
+// that barrier but measured slower, and TEAL thresholds apply to normalized values.)
+template<int Outputs, bool AddResidual = false, bool Gate = false, bool Rotate = false, bool Norm = false,
+         int Splits = 64, int Waves = 2>
+__global__ void __launch_bounds__(Waves * 64) project_waves(half* y, const half* x, const uint8_t* weights,
+        const half* scales, float threshold, int n, const half* residual,
+        Rotary rope = {}, const half* norm_weight = nullptr, float eps = 0.f) {
+    constexpr int columns = 4, rows = Waves * 64 / columns, per = Splits / rows;
+    static_assert(Splits % rows == 0, "whole splits per thread");
+    static_assert(!Norm || Splits * BLOCK_K == NORM_K, "the fused RMSNorm is 4096 wide");
+    constexpr int chunks = BLOCK_K * Outputs / 32, V = BLOCK_K / columns;
+    __shared__ float combine[Waves][columns * Outputs];
+    __shared__ float squares[Waves];
+    const int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
+    const int lane_col = threadIdx.x % columns, row = threadIdx.x / columns;
+    const int col = (blockIdx.x * columns + lane_col) * Outputs;
+
+    uint4 w[per][chunks];
+    float scale[per][Outputs], v[per][V];
+    #pragma unroll
+    for (int p = 0; p < per; ++p) {
+        const int split = row + p * rows;
+        #pragma unroll
+        for (int c = 0; c < chunks; ++c)
+            w[p][c] = reinterpret_cast<const uint4*>(weights)[(((size_t)blockIdx.x * chunks + c) * Splits + split) * columns + lane_col];
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j) scale[p][j] = __half2float(scales[(size_t)(split / 2) * n + col + j]);
+        #pragma unroll
+        for (int u = 0; u < V / 8; ++u) {
+            const uint4 raw = reinterpret_cast<const uint4*>(x + split * BLOCK_K + lane_col * V)[u];
+            const half* h = reinterpret_cast<const half*>(&raw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[p][8 * u + j] = __half2float(h[j]);
+        }
+    }
+    if constexpr (Norm) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int p = 0; p < per; ++p) {
+            #pragma unroll
+            for (int j = 0; j < V; ++j) sum += v[p][j] * v[p][j];
+        }
+        #pragma unroll
+        for (int offset = 32; offset > 0; offset /= 2) sum += __shfl_xor(sum, offset, 64);
+        if (lane == 0) squares[wave] = sum;
+        __syncthreads();
+        sum = 0.f;
+        #pragma unroll
+        for (int w2 = 0; w2 < Waves; ++w2) sum += squares[w2];
+        const float inv = static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / NORM_K) + eps)));
+        #pragma unroll
+        for (int p = 0; p < per; ++p) {
+            #pragma unroll
+            for (int u = 0; u < V / 8; ++u) {
+                const uint4 raw = reinterpret_cast<const uint4*>(
+                    norm_weight + (row + p * rows) * BLOCK_K + lane_col * V)[u];
+                const half* h = reinterpret_cast<const half*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float scaled = v[p][8 * u + j] * inv;
+                    asm volatile("" : "+v"(scaled));
+                    v[p][8 * u + j] = __half2float(__float2half(__half2float(__float2half(scaled)) * __half2float(h[j])));
+                }
+            }
+        }
+    }
+    float out[Outputs] = {};
+    #pragma unroll
+    for (int p = 0; p < per; ++p) {
+        int q[16], q_sum;
+        float s;
+        quantize_split<columns>(v[p], threshold, q, s, q_sum);
+        int acc[Outputs] = {};
+        #pragma unroll
+        for (int c = 0; c < chunks; ++c) {
+            const int half_rows = c / Outputs, j = c % Outputs;
+            const uint32_t words[4] = {w[p][c].x, w[p][c].y, w[p][c].z, w[p][c].w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int word = half_rows * 8 + 2 * k;
+                acc[j] = __builtin_amdgcn_sdot4((int)(words[k] & 0x0F0F0F0Fu), q[word], acc[j], false);
+                acc[j] = __builtin_amdgcn_sdot4((int)((words[k] >> 4) & 0x0F0F0F0Fu), q[word + 1], acc[j], false);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j) out[j] += (float)(acc[j] - 8 * q_sum) * s * scale[p][j];
+    }
+    // the 16 split rows of a wave differ in lane bits 2..5
+    #pragma unroll
+    for (int j = 0; j < Outputs; ++j) {
+        #pragma unroll
+        for (int offset = columns; offset < 64; offset *= 2) out[j] += __shfl_xor(out[j], offset, 64);
+    }
+    if (lane < columns) {
+        #pragma unroll
+        for (int j = 0; j < Outputs; ++j) combine[wave][lane * Outputs + j] = out[j];
+    }
+    __syncthreads();
+    if (threadIdx.x >= columns) return;
+    half activated;
+    #pragma unroll
+    for (int j = 0; j < Outputs; ++j) {
+        float total = 0.f;
+        #pragma unroll
+        for (int w2 = 0; w2 < Waves; ++w2) total += combine[w2][lane * Outputs + j];
+        half result = __float2half(total);
+        if constexpr (AddResidual) result = __hadd(result, residual[col + j]);
+        if constexpr (Rotate) {
+            if (j == 0) activated = result;
+            else store_rope(y, col, activated, result, rope);
+        } else if constexpr (Gate) {
+            if (j % 2 == 0) {
+                const float a = __half2float(result);
+                activated = __float2half(a / (1.f + expf(-a)));
+            } else {
+                y[(col + j) / 2] = __hmul(activated, result);
+            }
+        } else {
+            y[col + j] = result;
+        }
+    }
+}
+
 torch::Tensor pack_weights(torch::Tensor w) {
     TORCH_CHECK(w.is_cuda() && w.dim() == 2 && w.scalar_type() == torch::kUInt8,
                 "expected packed uint8 weights [K, N/2] on the GPU");
@@ -343,7 +473,7 @@ torch::Tensor pack_weights(torch::Tensor w) {
     const int outputs = n == 28672 ? 4 : 2;
     const int pack = 32 / outputs;
     const bool specialized = BLOCK_K == 64 && (k == 4096 || (k == 14336 && n == 4096));
-    const int columns = specialized && k == 14336 ? 8 : 4;
+    const int columns = 4;
     if (!specialized) {
         return w.reshape({k / BLOCK_K, BLOCK_K / pack, pack, n / (columns * outputs),
                           columns, outputs / 2}).permute({3, 1, 0, 4, 2, 5}).contiguous();
@@ -371,11 +501,14 @@ void launch(int tiles, int splits, int columns, bool specialized, cudaStream_t s
             float threshold, int n, const half* residual, const half* norm = nullptr, float eps = 0.f) {
     const size_t shared = (size_t)splits * columns * Outputs * sizeof(float);
     if (specialized && splits == 224) {
-        project<Outputs, AddResidual, Gate, 224, 8, 512, false, Norm><<<tiles, 512, shared, stream>>>(
-            dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
+        // down: 14336 inputs, 7 waves per tile, 2 splits per thread
+        if constexpr (!Norm) {
+            project_waves<Outputs, AddResidual, Gate, false, false, 224, 7><<<tiles, 448, 0, stream>>>(
+                dst, src, weights, scales, threshold, n, residual);
+        }
     } else if (specialized) {
-        project<Outputs, AddResidual, Gate, 64, 4, 256, false, Norm><<<tiles, 256, shared, stream>>>(
-            dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
+        project_waves<Outputs, AddResidual, Gate, false, Norm><<<tiles, 128, 0, stream>>>(
+            dst, src, weights, scales, threshold, n, residual, {}, norm, eps);
     } else {
         project<Outputs, AddResidual, Gate, 0, 4, 256, false, Norm><<<tiles, 256, shared, stream>>>(
             dst, src, weights, scales, threshold, n, splits, residual, {}, norm, eps);
@@ -403,8 +536,7 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor weights, torch::Tensor scales,
                 "packed weights have an incompatible BLOCK_K");
     const bool specialized = weights.scalar_type() == torch::kInt8;
     const int splits = weights.size(2), columns = weights.size(3);
-    TORCH_CHECK(specialized ? BLOCK_K == 64 && ((splits == 64 && columns == 4) ||
-                    (splits == 224 && columns == 8 && outputs == 2)) :
+    TORCH_CHECK(specialized ? BLOCK_K == 64 && columns == 4 && (splits == 64 || (splits == 224 && outputs == 2)) :
                     weights.scalar_type() == torch::kUInt8 && columns == 4, "invalid packed layout");
     const int n = weights.size(0) * columns * outputs;
     const int k = splits * BLOCK_K;
@@ -474,11 +606,11 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
     auto sp = reinterpret_cast<const half*>(scales.data_ptr<at::Half>());
     auto stream = at::cuda::getCurrentCUDAStream();
     if (nw) {
-        project<2,false,false,64,4,256,true,true><<<768,256,2048,stream>>>(
-            dst, src, wp, sp, threshold, 6144, 64, nullptr, rope, nw, (float)eps);
+        project_waves<2, false, false, true, true><<<768, 128, 0, stream>>>(
+            dst, src, wp, sp, threshold, 6144, nullptr, rope, nw, (float)eps);
     } else {
-        project<2,false,false,64,4,256,true><<<768,256,2048,stream>>>(
-            dst, src, wp, sp, threshold, 6144, 64, nullptr, rope);
+        project_waves<2, false, false, true><<<768, 128, 0, stream>>>(
+            dst, src, wp, sp, threshold, 6144, nullptr, rope);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
