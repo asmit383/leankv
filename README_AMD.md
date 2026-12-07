@@ -191,6 +191,8 @@ On MI350X it is a regression. Measured with the same `bench_rowskip.py` on the r
 | Down, no pruning | 17.0 | 53.9 | 65.5 |
 | Down, 50% | 17.0 | 45.4 | 55.7 |
 
+End-to-end on the same graph (batch 1, 128-token prompts), v2 reaches **141.1 tokens/s** unpruned and **168.5** at 50%, against **334.3** and **334.6** for the tiled kernel.
+
 The 64- and 128-byte row segments only reach ~0.5 TB/s against ~2.3 TB/s for the tiled kernel, so the wider 16-byte loads did not recover the first prototype's 512-byte segment efficiency. The last-arrival ticket also hurts: the final split of each output tile sums every partial serially, and that cost grows with the split count. With a 512-byte tile, 8 splits take 77.5 µs, 16 take 102.8 and 32 take 172.4, whereas the v1 prototype's separate finish kernel (one thread per output) stays at 36.8–40.2 µs. v2's best wide-tile configuration is still about 2x v1 and 3x tiled.
 
 The next design should keep v1's streaming shape — one 512-byte row per wave, 8-byte load per lane, 128 rows per split — and replace the ticket with a parallel finish kernel (or v1's atomics), rather than fusing the finish into the last arriving block. Raw logs, the experiments and the full diagnosis are in `leankv/teal/kernels/cuda/logs_amd/rowskip_v2_mi350x/SUMMARY.md` (local measurement artifacts, ignored by git like the other `logs_amd` files).
