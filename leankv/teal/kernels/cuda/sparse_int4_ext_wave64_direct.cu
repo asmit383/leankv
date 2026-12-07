@@ -188,117 +188,18 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
             scale[j] = __half2float(scales[(size_t)(split * BLOCK_K / 128) * n + col + j]);
     };
 
-    if constexpr (FixedSplits) {
-        // W4A8. Each thread loads its 64 / columns values of a split, RMS-normalizes them
-        // (Norm) and the split is quantized to int8 in registers (quantize_split). Every
-        // 32-bit weight word holds eight consecutive rows of one output (pack_weights):
-        // byte b carries row b in its low nibble and row 4 + b in its high nibble,
-        // offset-binary. So (u & 0x0F0F0F0F) and ((u >> 4) & 0x0F0F0F0F) are four unsigned
-        // weights each, and v_dot4_i32_i8 takes them against four int8 activations. Per
-        // split, exactly in int32:
-        //   sum((n - 8) q) = acc - 8 sum(q),  then * activation scale * group scale.
-        // The weights and scales of each thread's first split are loaded before the
-        // activation prologue, so their HBM latency overlaps it.
-        constexpr int V = BLOCK_K / columns;
-        auto load_values = [&](int split, float* v) {
-            #pragma unroll
-            for (int u = 0; u < V / 8; ++u) {
-                const uint4 raw = reinterpret_cast<const uint4*>(x + split * BLOCK_K + lane_col * V)[u];
-                const half* h = reinterpret_cast<const half*>(&raw);
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) v[8 * u + j] = __half2float(h[j]);
-            }
-        };
-        uint4 first[chunks];
-        float first_scale[Outputs], first_values[V];
-        load_scales(row, first_scale);   // rows <= FixedSplits, so row is a valid split
+    if constexpr (Norm) {
+        __shared__ __attribute__((aligned(16))) half normalized[NORM_K];
+        rms_normalize<threads>(normalized, x, norm_weight, eps);
+        x = normalized;
+    }
+    for (int split = row; split < splits; split += rows) {
+        Chunk w[chunks];
+        float scale[Outputs];
         #pragma unroll
-        for (int chunk = 0; chunk < chunks; ++chunk) {
-            const Chunk c = weight_chunk(row, chunk);
-            first[chunk] = *reinterpret_cast<const uint4*>(&c);
-        }
-        load_values(row, first_values);
-        if constexpr (Norm && FixedSplits * BLOCK_K == NORM_K) {
-            // one split per thread here: every input is normalized by exactly one thread,
-            // with rms_normalize's roundings
-            __shared__ float waves[threads / 64];
-            float sum = 0.f;
-            #pragma unroll
-            for (int j = 0; j < V; ++j) sum += first_values[j] * first_values[j];
-            #pragma unroll
-            for (int offset = 32; offset > 0; offset /= 2) sum += __shfl_xor(sum, offset, 64);
-            if (threadIdx.x % 64 == 0) waves[threadIdx.x / 64] = sum;
-            __syncthreads();
-            sum = 0.f;
-            #pragma unroll
-            for (int w = 0; w < threads / 64; ++w) sum += waves[w];
-            const float inv = static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / NORM_K) + eps)));
-            #pragma unroll
-            for (int u = 0; u < V / 8; ++u) {
-                const uint4 raw = reinterpret_cast<const uint4*>(norm_weight + row * BLOCK_K + lane_col * V)[u];
-                const half* h = reinterpret_cast<const half*>(&raw);
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float scaled = first_values[8 * u + j] * inv;
-                    asm volatile("" : "+v"(scaled));
-                    first_values[8 * u + j] =
-                        __half2float(__float2half(__half2float(__float2half(scaled)) * __half2float(h[j])));
-                }
-            }
-        }
-        for (int split = row; split < FixedSplits; split += rows) {
-            uint4 w[chunks];
-            float scale[Outputs], v[V];
-            if (split == row) {
-                #pragma unroll
-                for (int chunk = 0; chunk < chunks; ++chunk) w[chunk] = first[chunk];
-                #pragma unroll
-                for (int j = 0; j < Outputs; ++j) scale[j] = first_scale[j];
-                #pragma unroll
-                for (int j = 0; j < V; ++j) v[j] = first_values[j];
-            } else {
-                load_scales(split, scale);
-                #pragma unroll
-                for (int chunk = 0; chunk < chunks; ++chunk) {
-                    const Chunk c = weight_chunk(split, chunk);
-                    w[chunk] = *reinterpret_cast<const uint4*>(&c);
-                }
-                load_values(split, v);
-            }
-            int q[16], q_sum;   // the split's 64 int8 activations, four rows per word
-            float s;
-            quantize_split<columns>(v, threshold, q, s, q_sum);
-            int acc[Outputs] = {};
-            #pragma unroll
-            for (int chunk = 0; chunk < chunks; ++chunk) {
-                // chunk = half * Outputs + j: rows half * 32 .. + 32 of output j
-                const int half_rows = chunk / Outputs, j = chunk % Outputs;
-                const uint32_t words[4] = {w[chunk].x, w[chunk].y, w[chunk].z, w[chunk].w};
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const int word = half_rows * 8 + 2 * k;   // rows 8k .. 8k + 3, then + 4 .. + 7
-                    acc[j] = __builtin_amdgcn_sdot4((int)(words[k] & 0x0F0F0F0Fu), q[word], acc[j], false);
-                    acc[j] = __builtin_amdgcn_sdot4((int)((words[k] >> 4) & 0x0F0F0F0Fu), q[word + 1], acc[j], false);
-                }
-            }
-            #pragma unroll
-            for (int j = 0; j < Outputs; ++j)
-                partials[(split * columns + lane_col) * Outputs + j] = (float)(acc[j] - 8 * q_sum) * s * scale[j];
-        }
-    } else {
-        if constexpr (Norm) {
-            __shared__ __attribute__((aligned(16))) half normalized[NORM_K];
-            rms_normalize<threads>(normalized, x, norm_weight, eps);
-            x = normalized;
-        }
-        for (int split = row; split < splits; split += rows) {
-            Chunk w[chunks];
-            float scale[Outputs];
-            #pragma unroll
-            for (int chunk = 0; chunk < chunks; ++chunk) w[chunk] = weight_chunk(split, chunk);
-            load_scales(split, scale);
-            accumulate(split, w, scale);
-        }
+        for (int chunk = 0; chunk < chunks; ++chunk) w[chunk] = weight_chunk(split, chunk);
+        load_scales(split, scale);
+        accumulate(split, w, scale);
     }
     __syncthreads();
 
@@ -337,8 +238,14 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
 // W4A8 projection with `Waves` waves per output tile and Splits / (16 * Waves) splits per
 // thread: each thread issues the loads of all its splits up front, reduces the 16 split
 // rows of its wave with lane shuffles and the waves meet in a few words of shared memory,
-// so the tile needs no partials array and a single barrier. Same packed weights and
-// arithmetic as project's FixedSplits path (see there), same epilogues.
+// so the tile needs no partials array and a single barrier.
+// Arithmetic (W4A8): each thread's 64 / columns values of a split are quantized to int8
+// in registers (quantize_split). Every 32-bit weight word holds eight consecutive rows of
+// one output (pack_weights): byte b carries row b in its low nibble and row 4 + b in its
+// high nibble, offset-binary. So (u & 0x0F0F0F0F) and ((u >> 4) & 0x0F0F0F0F) are four
+// unsigned weights each, and v_dot4_i32_i8 takes them against four int8 activations. Per
+// split, exactly in int32: sum((n - 8) q) = acc - 8 sum(q), then * activation scale *
+// group scale.
 // Norm: RMSNorm over the 4096 inputs inside the kernel; each input is normalized by
 // exactly one thread with rms_normalize's roundings, after one barrier for the sum of
 // squares. (Quantizing x * norm_weight and scaling outputs by 1 / rms afterwards skips

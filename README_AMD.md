@@ -1,6 +1,6 @@
 # LeanKV on AMD Instinct MI350X
 
-On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. On the same graph and static cache, FP16 runs at **93.5 tokens/s** and unpruned int4 at **334.1**, so the like-for-like speedup is 3.57x and none of it comes from sparsity ([details](#comparing-sparsity-with-graphed-fp16)). A single-token attention kernel and RMSNorm fused into the projections then took unpruned int4 to **415.8 tokens/s** on the same harness ([details](#decode-beyond-the-projections)). Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
+On one MI350X, Mistral-7B-v0.3 reached **299.4 and 306.0 tokens/s** on two short prompts at batch size one, with int4 projection weights and a 50% activation sparsity target. The original dense PyTorch FP16 runs measured **52.9–60.1 tokens/s**. Those are end-to-end implementation baselines. The optimized path also changes fusion, caching and graph execution. On the same graph and static cache, FP16 runs at **93.5 tokens/s** and unpruned int4 at **334.1**, so the like-for-like speedup is 3.57x and none of it comes from sparsity ([details](#comparing-sparsity-with-graphed-fp16)). A single-token attention kernel and RMSNorm fused into the projections then took unpruned int4 to **415.8 tokens/s** on the same harness ([details](#decode-beyond-the-projections)). W4A8 projections with wave-reduced tiles and a wider attention kernel then reached **546.0 tokens/s** at a 16-window perplexity of 10.617 against 10.613 ([details](#w4a8-projections-and-wave-reduced-tiles)). Mistral-7B-Instruct-v0.3 originally streamed a 128-token reply at 297.1 tokens/s. The revised chat path measured **325.7 tokens/s** with a fresh 40% calibration.
 
 ## What was timed
 
@@ -244,6 +244,36 @@ Measured with `bench_sparsity_ablation.py --windows 16 --repeats 3` on the same 
 | + RMSNorm in QKV and gate/up, residual in `o_proj` | **415.8** | **416.3** |
 
 That is 2.405 ms per token, 24% faster than 334.3. The trace now shows 171 kernels and 2.40 ms of kernel time per token: gate/up 838 µs, down 574, QKV 375, `o_proj` 249, attention 235, `lm_head` 62 and argmax 18. Perplexity on these 16 validation windows (3,955 scored tokens) is 10.613 unpruned and 12.239 at 50%; the fused-norm path moved them by less than 0.02 from the attention-only path (10.614 and 12.252). They are not comparable to the 128-window table above, which scores a different set of windows.
+
+## W4A8 projections and wave-reduced tiles
+
+Measured on 7–8 December with `bench_sparsity_ablation.py --windows 16 --repeats 3 --modes int4` (median of 6 trials, spread under 0.01 ms; the harness checks that graph decode produces the same tokens as eager static-cache decode). Per-operator times come from `bench_decode_ops.py`, which replays each operator for 32 layers' worth of distinct weights in one graph.
+
+| Step | tok/s | 16-window perplexity |
+|---|---:|---:|
+| Start of 7 December | 415.8 | 10.613 |
+| Group-scale offset folded out of the inner loop, argmax and position advance in one kernel (`decode_head.cu`) | 468.0 | 10.614 |
+| Dequant masks held in registers so the compiler emits `v_and_or_b32` | 476.4 | 10.614 |
+| W4A8: activations quantized to int8 per 64-row split, `v_dot4_i32_i8` | 494.5 | 10.615 |
+| Two waves per output tile for QKV, o_proj and gate/up; lane-shuffle reduction | 521.5 | 10.614 |
+| Down projection with seven waves per tile | 533.7 | 10.612 |
+| Attention with 1024 threads per head | **546.0** | **10.617** |
+
+**Why W4A8.** A 1.88 GB grid-stride stream (gate/up of 32 layers) reads at 5.3 TB/s with loads only. Adding the FP16 dequant and `v_dot2` arithmetic drops it to 4.4 TB/s even with `v_and_or_b32`; the arithmetic alone takes 170–220 µs and does not hide under the loads. With int8 activations, each 32-bit weight word holds eight consecutive rows of one output, two masks give eight unsigned weights and two `v_dot4_i32_i8` consume them: the arithmetic alone takes 99 µs and the stream with it runs at 375 µs against 361 µs for loads only. Simulated int8 activations (round to nearest per group, symmetric scale) moved the 16-window perplexity from 10.614 to 10.621 with groups of 32 and 10.635 with groups of 128; the kernels use groups of 64, one per split.
+
+**Why fewer, deeper threads per tile.** One thread per 64-row split and a shared-memory partials array with a 256-thread barrier cost about 3 µs per gate/up call on top of the loads. Two waves per tile, each thread holding two splits with all its loads issued up front, reduce the 16 split rows of a wave with lane shuffles and meet once in a few words of shared memory: gate/up went from 19.3 to 16.5 µs in isolation.
+
+**Measured and dropped.**
+
+| Attempt | Result |
+|---|---|
+| Software-pipelined tiles (next tile's weights loaded before the current tile's arithmetic) in a persistent loop | Register use rose above the default 128-VGPR cap and spilled, then 200+ VGPRs cut occupancy to 2 waves per SIMD; every grid size was slower than one tile per workgroup |
+| Next tile's weights staged in shared memory with `global_load_lds` | Bitwise identical output, 23.4 µs against 19.3 µs |
+| int4 `lm_head` with the final RMSNorm fused | +11 tok/s, perplexity +0.11: off by default (`--int4-head`) |
+| RMSNorm deferred to the epilogue (quantize `x * norm_weight`, scale outputs by `1 / rms`) | Slower (507 against 521 tok/s) and wrong under TEAL thresholds, which apply to normalized values |
+| Persistent kernel with a grid barrier | Best barrier design measured 1.5 µs (per-workgroup arrival words, one polling workgroup, workgroup-scope fences only); an empty kernel in a graph costs 1.7 µs, so a megakernel saves time only through cross-phase weight prefetch |
+
+**Where a token goes now** (rocprofv3 kernel trace): 164 kernels, 1.82 ms of kernel time against 1.83 ms per token, so launch gaps are negligible. Projections take 1,538 µs (84%) at an average 2.3 TB/s, attention 192 µs, `lm_head` 66 µs, argmax, embedding and final norm 24 µs. At the 5.3 TB/s a long stream reaches, the projections would take about 680 µs; the difference is per-kernel ramp-up and tail, which only a persistent kernel that prefetches the next phase's weights can remove.
 
 ## Repository config sweep
 
