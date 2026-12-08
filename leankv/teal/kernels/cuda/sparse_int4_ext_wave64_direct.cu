@@ -271,8 +271,12 @@ __global__ void __launch_bounds__(Waves * 64) project_waves(half* y, const half*
     for (int p = 0; p < per; ++p) {
         const int split = row + p * rows;
         #pragma unroll
-        for (int c = 0; c < chunks; ++c)
-            w[p][c] = reinterpret_cast<const uint4*>(weights)[(((size_t)blockIdx.x * chunks + c) * Splits + split) * columns + lane_col];
+        for (int c = 0; c < chunks; ++c) {   // nontemporal: weights are read once per token (+13% stream rate, bench_hbm.hip)
+            using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+            const u32x4 raw = __builtin_nontemporal_load(
+                reinterpret_cast<const u32x4*>(weights) + (((size_t)blockIdx.x * chunks + c) * Splits + split) * columns + lane_col);
+            w[p][c] = make_uint4(raw[0], raw[1], raw[2], raw[3]);
+        }
         #pragma unroll
         for (int j = 0; j < Outputs; ++j) scale[p][j] = __half2float(scales[(size_t)(split / 2) * n + col + j]);
         #pragma unroll

@@ -2,14 +2,15 @@
 
 **Hand-written HIP kernels for batch-1 LLM decode on AMD Instinct.**
 
-Mistral-7B on one MI350X, one user, greedy decode: **550.7 tokens/s**. int4 weights, int8 activations, no speculative decoding, and graph decode token-identical to eager decode.
+Mistral-7B on one MI350X, one user, greedy decode: **565.4 tokens/s**. int4 weights, int8 activations, no speculative decoding, and graph decode token-identical to eager decode.
 
 | Mistral-7B-v0.3, 1× MI350X, batch 1 | tokens/s | vs FP16 |
 |---|---:|---:|
 | PyTorch FP16, HIP graph and static cache | 93.5 | 1.0× |
 | int4 projections, fused decode operators | 334.1 | 3.6× |
 | + single-token attention, RMSNorm inside the projections | 415.8 | 4.4× |
-| + W4A8, wave-reduced tiles, 1024-thread attention | **550.7** | **5.9×** |
+| + W4A8, wave-reduced tiles, 1024-thread attention | 550.7 | 5.9× |
+| + nontemporal weight loads (second MI350X: 547.6 before, same box) | **565.4** | **6.0×** |
 
 Same harness for every row: 128 greedy decode steps replayed in a HIP graph after prefill, median of repeated trials, and a check that graph decode produces the same tokens as eager static-cache decode. int4 weights cost about 4% perplexity against FP16 (WikiText-2, 5.263 against 5.051). The kernel work since costs almost nothing: 16-window perplexity is 10.617 against 10.613 for the first int4 path.
 

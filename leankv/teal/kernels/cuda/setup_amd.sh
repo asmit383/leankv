@@ -12,6 +12,9 @@ R=https://repo.radeon.com/rocm/manylinux/rocm-rel-$ROCM_REL
 echo "=== 1/3  venv ==="
 python3 -m venv "$VENV" 2>/dev/null || { apt-get update -qq; apt-get install -y -qq python3-venv; python3 -m venv "$VENV"; }
 . "$VENV/bin/activate"
+# Images can pin torch through a global pip config (Runcrate's sets
+# install.constraint to torch==2.11.0); every number here was measured on 2.9.1.
+export PIP_CONFIG_FILE=/dev/null
 pip install -q -U pip wheel
 
 echo "=== 2/3  ROCm PyTorch + deps ==="
