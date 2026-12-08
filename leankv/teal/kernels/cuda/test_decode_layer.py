@@ -3,9 +3,8 @@
 Random weights at Mistral's shapes, int4 group-128 quantization as mistral_int4 does it,
 the same packed layouts, RoPE tables with theta 1e6 and a 256-slot cache filled up to
 position 200. The reference runs the five existing kernels (qkv_rope, decode_attention,
-o_proj, gate/up, down) per layer; decoder_stack must match its output and new K/V rows,
-for one layer and for 32 layers chained in one launch. Then both are timed in a graph,
-and the phases of one layer inside the 32-layer launch are timestamped.
+o_proj, gate/up, down) per layer; decoder_chain must match its output and new K/V rows,
+for one layer and for 32 layers chained in one launch. Then both are timed in a graph.
 
     python test_decode_layer.py
 """
@@ -55,7 +54,7 @@ position = torch.full((1,), POS, dtype=torch.long, device="cuda")
 slot = position.clone()
 keys0 = torch.randn(1, 8, CAP, 128, device="cuda").half()
 values0 = torch.randn(1, 8, CAP, 128, device="cuda").half()
-scratch = torch.zeros(64 * 1024, dtype=torch.int32, device="cuda")
+scratch = torch.zeros(layer_ext.chain_scratch_bytes() // 4, dtype=torch.int32, device="cuda")
 
 
 def reference(h, w, keys, values):
@@ -73,8 +72,8 @@ def table(ws, caches):
                                  [c[0] for c in caches], [c[1] for c in caches], zero)
 
 
-def stack(h, tab, stamps=None, stamp_layer=0):
-    return layer_ext.decoder_stack(h, tab, CAP, 1e-5, cos, sin, position, slot, scratch, stamps, stamp_layer)
+def stack(h, tab):
+    return layer_ext.decoder_chain(h, tab, CAP, 1e-5, cos, sin, position, slot, scratch)
 
 
 def compare(label, out, ref, caches_f, caches_r):
@@ -96,7 +95,7 @@ h = torch.randn(1, 1, 4096, device="cuda").half()
 layers = [make_layer() for _ in range(L)]
 fresh = lambda n: [(keys0.clone(), values0.clone()) for _ in range(n)]
 
-# one layer, launched three times: barrier generations and tickets carry over
+# one layer, launched three times: launch numbers and tickets carry over
 cr, cf = fresh(1), fresh(1)
 ref = reference(h, layers[0], *cr[0])
 t1 = table(layers[:1], cf)
@@ -157,20 +156,26 @@ def chain():
 timed(chain, "five kernels per layer")
 timed(lambda: stack(h, tL), f"{L} layers in one launch")
 
-# where layer 1 of the 32-layer launch spends its time (100 MHz real-time clock, thread 0
-# of each workgroup)
-stamps = torch.zeros(256 * 16, dtype=torch.int64, device="cuda")
-for _ in range(3):
-    stack(h, tL, stamps, 1)
+# where the 32-layer launch spends its time: per phase, medians over layers 1..30 of the
+# time from the previous phase's last block to this phase's first and last done
+stamps = torch.zeros(L * 2464 * 3, dtype=torch.int64, device="cuda")
+layer_ext.decoder_chain(h, tL, CAP, 1e-5, cos, sin, position, slot, scratch, stamps)
 torch.cuda.synchronize()
-names = ["start", "P1 QKV done", "barrier 1", "P2 attention done", "barrier 2", "P3 staged", "P3 projected",
-         "P3 o_proj done", "barrier 3", "P4 staged", "P4 projected", "P4 gate/up done", "barrier 4",
-         "P5 staged", "P5 down done"]
-st = stamps.view(256, 16)[:, :len(names)].double()
-rel = (st - st[:, 0].min()) * 10 / 1000
+st = stamps.view(L, 2464, 3).double().cpu() * 0.01   # us
+bounds = [0, 384, 416, 672, 1568, 2464]
+names = ["QKV", "attention", "o_proj", "gate/up", "down"]
 for i, name in enumerate(names):
-    c = rel[:, i]
-    print(f"{name:18} median {c.median().item():6.2f}  max {c.max().item():6.2f} us")
+    lag, span, start = [], [], []
+    for layer in range(1, L - 1):
+        blocks = st[layer, bounds[i]:bounds[i + 1]]
+        prev = st[layer, bounds[i - 1]:bounds[i]] if i else st[layer - 1, bounds[4]:bounds[5]]
+        prev_done = prev[:, 2].max()
+        lag.append((blocks[:, 1].min() - prev_done).item())    # last producer done -> first consumer sees it
+        span.append((blocks[:, 2].max() - prev_done).item())   # -> this phase complete
+        start.append((prev_done - blocks[:, 0].min()).item())   # how early its first block was resident
+    med = lambda v: sorted(v)[len(v) // 2]
+    print(f"{name:10} signal {med(lag):6.2f} us   phase done {med(span):6.2f} us after the previous   "
+          f"first block resident {med(start):7.2f} us before")
 
 print("ALL OK" if failures == 0 else f"{failures} FAILURES")
 sys.exit(1 if failures else 0)

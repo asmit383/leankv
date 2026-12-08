@@ -1,29 +1,36 @@
-// decode_layer.cu — the Mistral-7B decoder stack in one persistent launch, batch-1 decode,
-// W4A8. Experimental: correct, not yet faster than the five-kernel path, and not wired into
-// mistral_decode.
+// decode_layer.cu — every Mistral-7B decoder layer in one launch, batch-1 decode, W4A8,
+// ordered by block index instead of by kernel boundaries or grid barriers.
 //
 // A kernel launch costs about 4.5 us of ramp-up and tail on MI350X beyond the bytes it
-// moves, and a decode layer is five launches (QKV, attention, o_proj, gate/up, down).
-// Here 256 workgroups (one per compute unit) of seven one-wave slots run every layer's
-// five phases back to back, separated by grid barriers, and load the weights of the next
-// phase before waiting at each barrier.
+// moves, and a decode layer is five launches. Here one ordinary launch holds every phase of
+// every layer, laid out block after block:
 //
-//   P1 QKV      768 tiles   input RMSNorm, W4A8, RoPE; q to q_buf, new K/V row to the cache
-//   P2 attention 32 heads   one workgroup per head
-//   P3 o_proj   512 tiles   h2 = h + o
-//   P4 gate/up 1792 tiles   post-attention RMSNorm, SiLU(gate) * up
-//   P5 down    3584 items   512 output tiles x 7 parts of 32 splits; the last part of a
-//                           tile to finish (atomic ticket) adds the parts in order plus h2
+//   QKV       192 blocks  input RMSNorm, W4A8, RoPE; q to q_buf, new K/V row to the cache
+//   attention  32 blocks  one head each
+//   o_proj    128 blocks  h2 = h + o
+//   gate/up   448 blocks  post-attention RMSNorm, SiLU(gate) * up
+//   down      896 blocks  512 output tiles x 7 parts of 2048 inputs; the last part of a tile
+//                         to finish (atomic ticket) adds the parts in order plus h2
 //
-// Work item i of a phase runs on workgroup i % 256, slot i / 256, so every phase spreads
-// over all compute units. Data that one phase writes and another reads within the launch
-// goes through buffer loads and stores with sc0 sc1 set, which bypass the per-XCD L2 (the
-// eight XCDs' L2 caches are not coherent with each other); a wave waits for its stores to
-// be acknowledged before arriving at a barrier.
+// A block is four one-wave work items (attention: one head with all 256 threads). It first
+// issues its weight loads, then waits for the previous phase to be complete, stages its input
+// vector in shared memory, computes, stores and reports itself done. A block only ever waits
+// on blocks with lower indices, which the hardware dispatches first, so the launch cannot
+// deadlock however few blocks fit; and every resident block's weights are in flight while
+// earlier phases finish, which kernel boundaries prevent.
 //
-// Measured on MI350X (test_decode_layer.py, 32 layers in a graph): 75.7 us per layer vs
-// 56.6 for the five kernels. The weights prefetched in registers fill the 256 VGPRs and
-// spill; the next step is a shared-memory ring filled with buffer_load_lds.
+// Completion without a hot spot: a finished block adds 1 to one of 64 sub-counters of its
+// phase (each on its own 128-byte line); the block that completes a sub-counter adds 1 to the
+// phase's second-level counter; the one that completes that writes the phase's done flag in
+// R copies 4 KB apart, and a waiting block polls copy blockIdx % R. Every launch adds exactly
+// the same counts, so a counter is complete when it reaches a multiple of its share; flags hold
+// the launch number (signal word 0, advanced by the block that finishes the last phase). So
+// nothing is reset between tokens and the launch can be replayed from a graph.
+//
+// Data that one phase writes and another reads goes through buffer loads and stores with
+// sc0 sc1, which bypass the per-XCD L2 (the eight XCDs' L2 caches are not coherent with each
+// other); a block waits for its stores to be acknowledged before reporting done. Counter
+// updates are relaxed: a release would write back the whole L2.
 //
 // Projection arithmetic is the W4A8 of sparse_int4_ext_wave64_direct.cu: activations
 // quantized to int8 per 64-row split (s = max|x| / 127), weights in that file's
@@ -39,19 +46,19 @@ namespace {
 
 constexpr int HIDDEN = 4096, FF = 14336, QKV_N = 6144, HEADS = 32, KV_HEADS = 8, DIM = 128;
 constexpr int BLOCK_K = 64, COLUMNS = 4, SPLITS = HIDDEN / BLOCK_K;     // 64
-// seven one-wave slots: 2 waves per SIMD, so 256 VGPRs per wave for the prefetched weights
-constexpr int SLOTS = 7, THREADS = SLOTS * 64, GRID = 256;
-constexpr int ROWS = 64 / COLUMNS, P = SPLITS / ROWS;   // a lane covers splits row + 16 p, p < 4
+constexpr int THREADS = 256, ITEMS = THREADS / 64;                       // four one-wave items
 constexpr int QKV_TILES = QKV_N / 8, O_TILES = HIDDEN / 8, GU_TILES = 2 * FF / 16;
 constexpr int DN_SPLITS = FF / BLOCK_K, DN_PARTS = 7, DN_PART_SPLITS = DN_SPLITS / DN_PARTS;   // 224, 7, 32
 constexpr int DN_TILES = HIDDEN / 8, DN_ITEMS = DN_TILES * DN_PARTS;
-static_assert(GU_TILES == GRID * SLOTS && DN_ITEMS == 2 * GRID * SLOTS, "work per slot");
+constexpr int PHASES = 5;
+constexpr int PAIRS = ITEMS / 2;                                        // projection tiles per block
+constexpr int BLOCKS[PHASES] = {QKV_TILES / PAIRS, HEADS, O_TILES / PAIRS, GU_TILES / PAIRS, DN_ITEMS / ITEMS};
+constexpr int PER_LAYER = BLOCKS[0] + BLOCKS[1] + BLOCKS[2] + BLOCKS[3] + BLOCKS[4];   // 2464
+static_assert(DN_TILES % ITEMS == 0, "a down block's items share one part");
 
 // ---- buffer memory access -----------------------------------------------------------------
-// Everything goes through buffer instructions: pointers read from the layer table are generic,
-// and generic (flat) loads also count against lgkmcnt, so every __syncthreads would wait for
-// the weight prefetches in flight. COHERENT (sc0 sc1) bypasses the per-XCD L2 for data written
-// within the launch; STREAM (nt) marks weights, read once per token.
+// COHERENT (sc0 sc1) bypasses the per-XCD L2 for data written within the launch; STREAM (nt)
+// marks weights, read once per token.
 constexpr int COHERENT = 1 | 16, STREAM = 2, PLAIN = 0;
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* base) {
     return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), 0, 0x7fffffff, 0x00020000);
@@ -78,40 +85,6 @@ __device__ __forceinline__ uint32_t pack(half a, half b) {
     return (uint32_t)__half_as_ushort(a) | ((uint32_t)__half_as_ushort(b) << 16);
 }
 __device__ __forceinline__ float as_float(uint32_t v) { return __uint_as_float(v); }
-
-// ---- grid barrier ------------------------------------------------------------------------
-// Per-workgroup arrival words; the last workgroup (which never runs attention) polls them
-// and raises the flag. gen grows by one per barrier and starts from the flag value at
-// kernel entry, which every workgroup reads before any of them can pass this launch's
-// first barrier. A wave's vector loads return in order, so the polling wave should be one
-// with no prefetch in flight.
-struct Barrier {
-    unsigned* arrivals;
-    unsigned* flag;
-    unsigned gen;
-    // stored: this wave wrote data the next phase reads; it waits for the stores to be
-    // acknowledged (vmcnt counts loads too, so issue prefetches after arrive).
-    __device__ void arrive(bool stored) {
-        ++gen;
-        if (stored) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-        __syncthreads();
-        if (threadIdx.x == 0)
-            __hip_atomic_store(&arrivals[blockIdx.x], gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    __device__ void wait(int poll_wave) {
-        const int lane = (int)threadIdx.x - 64 * poll_wave;
-        if (lane >= 0 && lane < 64) {
-            if (blockIdx.x == GRID - 1) {
-                for (unsigned b = lane; b < gridDim.x; b += 64)
-                    while (__hip_atomic_load(&arrivals[b], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != gen) {}
-                if (lane == 0) __hip_atomic_store(flag, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            } else if (lane == 0) {
-                while (__hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != gen) {}
-            }
-        }
-        __syncthreads();
-    }
-};
 
 // ---- W4A8 pieces (as in sparse_int4_ext_wave64_direct.cu) --------------------------------
 __device__ __forceinline__ void quantize_split(const float* v, float threshold, int* q, float& scale, int& sum) {
@@ -155,17 +128,23 @@ __device__ __forceinline__ void dot_split(const uint4* w, const int* q, int* acc
     }
 }
 
-// Weights and group scales of one 4096-wide output tile for one lane: four splits. Sized
-// for 4 outputs per column; a 2-output tile uses the first half of each row.
+// A projection tile is two waves, exactly as project_waves<..., Waves = 2> in
+// sparse_int4_ext_wave64_direct.cu, so every rounding matches the five-kernel path: thread
+// row r = 16 * (wave of the pair) + lane / 4 covers splits r and r + 32; a wave sums its two
+// splits, reduces over its 16 rows with lane shuffles, and the pair adds the two waves' totals
+// in order. The RMSNorm's sum of squares is combined the same way.
+constexpr int PAIR_ROWS = 32, PER = SPLITS / PAIR_ROWS;   // 2 splits per lane
+
+// Weights and group scales of one 4096-wide output tile for one lane of a pair.
 struct TileWeights {
-    uint4 w[P][8];
-    float scale[P][4];
+    uint4 w[PER][8];
+    float scale[PER][4];
     template <int OUTPUTS>
     __device__ void load(const uint4* weights, const half* scales, int n, int tile, int row, int lane_col) {
         const int col = (tile * COLUMNS + lane_col) * OUTPUTS;
         #pragma unroll
-        for (int p = 0; p < P; ++p) {
-            const int split = row + ROWS * p;
+        for (int p = 0; p < PER; ++p) {
+            const int split = row + PAIR_ROWS * p;
             #pragma unroll
             for (int c = 0; c < 2 * OUTPUTS; ++c)
                 w[p][c] = load16<STREAM>(weights, ((((tile * 2 * OUTPUTS + c) * SPLITS + split) * COLUMNS) + lane_col) * 16);
@@ -187,68 +166,82 @@ __device__ __forceinline__ void load_split(const half* x, int split, int lane_co
     }
 }
 
-// 1 / RMS of the 4096-vector x; the wave's 64 lanes cover it once.
-__device__ float rms_inv(const half* x, int row, int lane_col, float eps) {
-    float sum = 0.f;
-    #pragma unroll
-    for (int p = 0; p < P; ++p) {
-        float v[16];
-        load_split(x, row + ROWS * p, lane_col, v);
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) sum += v[j] * v[j];
-    }
-    #pragma unroll
-    for (int o = 32; o > 0; o /= 2) sum += __shfl_xor(sum, o, 64);
-    return static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / HIDDEN) + eps)));
-}
+struct PairShared {
+    float combine[2][2][16];   // [pair][wave of the pair][column * outputs]
+    float squares[2][2];
+};
 
-// One wave's 4096-wide projection tile of x, with LlamaRMSNorm's roundings
-// fp16(fp16(x * inv) * weight) when norm is given; x and norm in shared memory. Lanes 0..3
-// return the totals of their column.
+// One pair's 4096-wide projection tile of x (shared memory), with LlamaRMSNorm's roundings
+// fp16(fp16(x * inv) * weight) when norm is given. Every wave of the block must call it (it
+// synchronizes the block). Lanes 0..3 of the pair's first wave return the totals.
 template <int OUTPUTS>
-__device__ void project_tile(const TileWeights& tw, const half* x, const half* norm, float inv, float threshold,
-                             int row, int lane_col, float (&out)[OUTPUTS]) {
+__device__ void project_pair(const TileWeights& tw, const half* x, const half* norm, float eps, float threshold,
+                             int pair, int w2, int row, int lane_col, PairShared& sh, float (&out)[OUTPUTS]) {
+    const int lane = threadIdx.x % 64;
+    float v[PER][16];
     #pragma unroll
-    for (int j = 0; j < OUTPUTS; ++j) out[j] = 0.f;
-    #pragma unroll
-    for (int p = 0; p < P; ++p) {
-        // one split at a time: hoisting the next splits' shared-memory reads would need
-        // registers that hold prefetched weights
-        asm volatile("" ::: "memory");
-        const int split = row + ROWS * p;
-        float v[16];
-        load_split(x, split, lane_col, v);
-        if (norm) {
+    for (int p = 0; p < PER; ++p) load_split(x, row + PAIR_ROWS * p, lane_col, v[p]);
+    if (norm) {
+        float sum = 0.f;
+        #pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) sum += v[p][j] * v[p][j];
+        }
+        #pragma unroll
+        for (int o = 32; o > 0; o /= 2) sum += __shfl_xor(sum, o, 64);
+        if (lane == 0) sh.squares[pair][w2] = sum;
+        __syncthreads();
+        sum = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) sum += sh.squares[pair][k];
+        const float inv = static_cast<float>(1.0 / sqrt(static_cast<double>(sum * (1.f / HIDDEN) + eps)));
+        #pragma unroll
+        for (int p = 0; p < PER; ++p) {
             float w[16];
-            load_split(norm, split, lane_col, w);
+            load_split(norm, row + PAIR_ROWS * p, lane_col, w);
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                float scaled = v[j] * inv;
+                float scaled = v[p][j] * inv;
                 asm volatile("" : "+v"(scaled));
-                v[j] = __half2float(__float2half(__half2float(__float2half(scaled)) * w[j]));
+                v[p][j] = __half2float(__float2half(__half2float(__float2half(scaled)) * w[j]));
             }
         }
+    }
+    float part[OUTPUTS] = {};
+    #pragma unroll
+    for (int p = 0; p < PER; ++p) {
         int q[16], qs, acc[OUTPUTS] = {};
         float s;
-        quantize_split(v, threshold, q, s, qs);
+        quantize_split(v[p], threshold, q, s, qs);
         dot_split<OUTPUTS>(tw.w[p], q, acc);
         #pragma unroll
-        for (int j = 0; j < OUTPUTS; ++j) out[j] += (float)(acc[j] - 8 * qs) * s * tw.scale[p][j];
+        for (int j = 0; j < OUTPUTS; ++j) part[j] += (float)(acc[j] - 8 * qs) * s * tw.scale[p][j];
     }
     #pragma unroll
     for (int j = 0; j < OUTPUTS; ++j) {
         #pragma unroll
-        for (int o = COLUMNS; o < 64; o *= 2) out[j] += __shfl_xor(out[j], o, 64);
+        for (int o = COLUMNS; o < 64; o *= 2) part[j] += __shfl_xor(part[j], o, 64);
+    }
+    if (lane < COLUMNS) {
+        #pragma unroll
+        for (int j = 0; j < OUTPUTS; ++j) sh.combine[pair][w2][lane * OUTPUTS + j] = part[j];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < OUTPUTS; ++j) {
+        float total = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) total += sh.combine[pair][k][(lane % COLUMNS) * OUTPUTS + j];
+        out[j] = total;
     }
 }
 
-// Copies `count` halves written earlier in this launch into shared memory with
-// L2-bypassing 16-byte loads by threads first .. first + copiers - 1 (waves with no
-// prefetch in flight return sooner); every thread hits the barrier.
-__device__ void stage(half* dst, const half* src, int count, int tid, int first = 0, int copiers = THREADS) {
-    const int t = tid - first;
-    if (t >= 0 && t < copiers)
-        for (int i = t; i < count / 8; i += copiers) reinterpret_cast<uint4*>(dst)[i] = load16(src, i * 16);
+// Copies `count` halves into shared memory with 16-byte loads (AUX: COHERENT for data
+// written within the launch, PLAIN for read-only data); every thread hits the barrier.
+template <int AUX = COHERENT>
+__device__ void stage(half* dst, const half* src, int count, int tid) {
+    for (int i = tid; i < count / 8; i += THREADS) reinterpret_cast<uint4*>(dst)[i] = load16<AUX>(src, i * 16);
     __syncthreads();
 }
 
@@ -263,41 +256,110 @@ struct LayerWeights {
     float t_qkv, t_o, t_gu, t_dn;   // 0 for dense
 };
 
-struct Stack {
+// ---- phase completion ---------------------------------------------------------------------
+constexpr int SUB = 64, R = 16;
+constexpr int SUB_REGION = SUB * 32 + 32;   // words per phase: sub-counter lines, then level 2
+constexpr int FLAG_STRIDE = 1024;           // words: copies of a done flag sit 4 KB apart
+constexpr int MAX_LAYERS = 32;
+// signal layout (words), the same for any layer count so one scratch serves every table:
+// [0] launch number, then MAX_LAYERS * PHASES counter regions, then the flags
+constexpr int64_t FLAG_BASE = 32 + (int64_t)MAX_LAYERS * PHASES * SUB_REGION;
+constexpr int64_t SIGNAL_WORDS = FLAG_BASE + (int64_t)MAX_LAYERS * PHASES * R * FLAG_STRIDE;
+
+struct Chain {
     const LayerWeights* layers; int count; int capacity;
     const half* input; half* output;   // [4096] residual stream in and out
     float eps;
     const half* cos; const half* sin; const int64_t* position; const int64_t* slot;
     // scratch, written and read within the launch
     half* h_mid[2]; half* q_buf; half* attn_buf; half* h2_buf; half* g_buf; float* dn_part; unsigned* tickets;
-    unsigned* sync;
-    unsigned long long* stamps; int stamp_layer;   // optional per-workgroup phase timestamps of one layer
+    unsigned* signal;
+    unsigned long long* stamps;   // optional: per block start, inputs ready, done (100 MHz clock)
 };
 
-// ---- P2: single-token attention of one head with the whole workgroup ---------------------
-__device__ void attend_head(const Stack& S, const LayerWeights& W, int head, int tid, float* probs, float* q,
-                            float* scratch, float (*parts)[DIM]) {
-    constexpr int WAVES = THREADS / 64, SCORE_LANES = 4, ROW_LANES = DIM / 8, ROW_GROUPS = THREADS / ROW_LANES;
-    const int kv = head / (HEADS / KV_HEADS);
+__device__ __forceinline__ unsigned* done_flag(const Chain& S, int ph, int copy) {
+    return S.signal + FLAG_BASE + ((int64_t)ph * R + copy) * FLAG_STRIDE;
+}
+
+// Waits until phase ph of this launch is complete.
+__device__ void wait_phase(const Chain& S, int ph, unsigned epoch) {
+    if (threadIdx.x == 0) {
+        unsigned* flag = done_flag(S, ph, blockIdx.x % R);
+        while (__hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < epoch) __builtin_amdgcn_s_sleep(1);
+        if (S.stamps) S.stamps[blockIdx.x * 3 + 1] = __builtin_amdgcn_s_memrealtime();
+    }
+    __syncthreads();
+}
+
+// Reports this block done with phase ph (its index within the phase: k, of `blocks`), after
+// every wave's stores are acknowledged. last: this is the launch's final phase.
+__device__ void finish_phase(const Chain& S, int ph, int k, int blocks, unsigned epoch, bool last) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (S.stamps) S.stamps[blockIdx.x * 3 + 2] = __builtin_amdgcn_s_memrealtime();
+        const int sub = k % SUB;
+        const unsigned in_sub = blocks / SUB + (sub < blocks % SUB), subs = blocks < SUB ? blocks : SUB;
+        unsigned* region = S.signal + 32 + (int64_t)ph * SUB_REGION;
+        if ((__hip_atomic_fetch_add(region + sub * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1) % in_sub == 0 &&
+            (__hip_atomic_fetch_add(region + SUB * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1) % subs == 0) {
+            for (int r = 0; r < R; ++r) __hip_atomic_store(done_flag(S, ph, r), epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            // every block of the launch is done: the next launch counts one higher
+            if (last) __hip_atomic_store(S.signal, epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+// ---- attention: one head with the whole block ---------------------------------------------
+// Rows of earlier positions are loaded before waiting for QKV (they are from earlier tokens);
+// the current position's row, written by this launch's QKV, is loaded coherently after.
+constexpr int SCORE_LANES = 4, SCORE_PASS = THREADS / SCORE_LANES, K_PREFETCH = 2;   // 128 positions
+constexpr int ROW_LANES = DIM / 8, ROW_GROUPS = THREADS / ROW_LANES, V_PREFETCH = 8;     // 128 positions
+__device__ void attend_head(const Chain& S, const LayerWeights& W, int head, int ph_qkv, unsigned epoch, float* probs,
+                            float* q, float* scratch, float (*parts)[DIM]) {
+    constexpr int WAVES = THREADS / 64, KC = DIM / SCORE_LANES / 8;   // 4 chunks of 16 bytes per score lane
+    const int tid = threadIdx.x, kv = head / (HEADS / KV_HEADS);
     const int current = (int)*S.slot, n = min(current + 1, S.capacity);
+    const half* k_head = W.keys + (size_t)kv * S.capacity * DIM;
+    const half* v_head = W.values + (size_t)kv * S.capacity * DIM;
+    const int sub = tid % SCORE_LANES, first = tid / SCORE_LANES, lane = tid % ROW_LANES, group = tid / ROW_LANES;
+    auto k_offset = [&](int t, int c) { return (t * DIM + sub * (DIM / SCORE_LANES)) * 2 + 16 * c; };
+    auto v_offset = [&](int t) { return (t * DIM + lane * 8) * 2; };
+    uint4 kp[K_PREFETCH][KC], vp[V_PREFETCH];
+    #pragma unroll
+    for (int i = 0; i < K_PREFETCH; ++i) {
+        const int t = first + i * SCORE_PASS;
+        #pragma unroll
+        for (int c = 0; c < KC; ++c) kp[i][c] = t < n && t != current ? load16<PLAIN>(k_head, k_offset(t, c)) : make_uint4(0, 0, 0, 0);
+    }
+    #pragma unroll
+    for (int i = 0; i < V_PREFETCH; ++i) {
+        const int t = group + i * ROW_GROUPS;
+        vp[i] = t < n && t != current ? load16<PLAIN>(v_head, v_offset(t)) : make_uint4(0, 0, 0, 0);
+    }
+    wait_phase(S, ph_qkv, epoch);
     if (tid < DIM / 2) {
         const uint32_t pair = load4(S.q_buf, (head * DIM + 2 * tid) * 2);
         q[2 * tid] = __half2float(__ushort_as_half((unsigned short)(pair & 0xFFFF)));
         q[2 * tid + 1] = __half2float(__ushort_as_half((unsigned short)(pair >> 16)));
     }
+    #pragma unroll
+    for (int i = 0; i < K_PREFETCH; ++i)
+        if (first + i * SCORE_PASS == current) {
+            #pragma unroll
+            for (int c = 0; c < KC; ++c) kp[i][c] = load16(k_head, k_offset(current, c));
+        }
+    #pragma unroll
+    for (int i = 0; i < V_PREFETCH; ++i)
+        if (group + i * ROW_GROUPS == current) vp[i] = load16(v_head, v_offset(current));
     __syncthreads();
-    const half* k_head = W.keys + (size_t)kv * S.capacity * DIM;
-    const half* v_head = W.values + (size_t)kv * S.capacity * DIM;
-    // scores: four threads per position; the current position's row was written in P1
-    const int sub = tid % SCORE_LANES;
+
     float local_max = -INFINITY;
-    for (int t = tid / SCORE_LANES; t < n; t += THREADS / SCORE_LANES) {
-        const int offset = (t * DIM + sub * (DIM / SCORE_LANES)) * 2;
+    auto score = [&](int t, const uint4 (&raw)[KC]) {
         float dot = 0.f;
         #pragma unroll
-        for (int c = 0; c < DIM / SCORE_LANES / 8; ++c) {
-            const uint4 raw = t == current ? load16(k_head, offset + 16 * c) : load16<PLAIN>(k_head, offset + 16 * c);
-            const half2* h = reinterpret_cast<const half2*>(&raw);
+        for (int c = 0; c < KC; ++c) {
+            const half2* h = reinterpret_cast<const half2*>(&raw[c]);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float2 f = __half22float2(h[j]);
@@ -310,6 +372,15 @@ __device__ void attend_head(const Stack& S, const LayerWeights& W, int head, int
         dot *= 0.08838834764831845f;   // 1 / sqrt(128)
         if (sub == 0) probs[t] = dot;
         local_max = fmaxf(local_max, dot);
+    };
+    #pragma unroll
+    for (int i = 0; i < K_PREFETCH; ++i)
+        if (first + i * SCORE_PASS < n) score(first + i * SCORE_PASS, kp[i]);
+    for (int t = first + K_PREFETCH * SCORE_PASS; t < n; t += SCORE_PASS) {
+        uint4 raw[KC];
+        #pragma unroll
+        for (int c = 0; c < KC; ++c) raw[c] = t == current ? load16(k_head, k_offset(t, c)) : load16<PLAIN>(k_head, k_offset(t, c));
+        score(t, raw);
     }
     auto reduce = [&](float v, bool is_max) {
         #pragma unroll
@@ -334,11 +405,8 @@ __device__ void attend_head(const Stack& S, const LayerWeights& W, int head, int
     }
     const float total = reduce(local_sum, false);
     // values: 16 lanes per row (8 dims each), ROW_GROUPS groups over positions
-    const int lane = tid % ROW_LANES, group = tid / ROW_LANES;
     float acc[8] = {};
-    for (int t = group; t < n; t += ROW_GROUPS) {
-        const int offset = (t * DIM + lane * 8) * 2;
-        const uint4 raw = t == current ? load16(v_head, offset) : load16<PLAIN>(v_head, offset);
+    auto accumulate = [&](int t, const uint4& raw) {
         const half2* h = reinterpret_cast<const half2*>(&raw);
         const float p = probs[t];
         #pragma unroll
@@ -347,7 +415,12 @@ __device__ void attend_head(const Stack& S, const LayerWeights& W, int head, int
             acc[2 * j] += p * f.x;
             acc[2 * j + 1] += p * f.y;
         }
-    }
+    };
+    #pragma unroll
+    for (int i = 0; i < V_PREFETCH; ++i)
+        if (group + i * ROW_GROUPS < n) accumulate(group + i * ROW_GROUPS, vp[i]);
+    for (int t = group + V_PREFETCH * ROW_GROUPS; t < n; t += ROW_GROUPS)
+        accumulate(t, t == current ? load16(v_head, v_offset(t)) : load16<PLAIN>(v_head, v_offset(t)));
     #pragma unroll
     for (int j = 0; j < 8; ++j) parts[group][lane * 8 + j] = acc[j];
     __syncthreads();
@@ -361,267 +434,172 @@ __device__ void attend_head(const Stack& S, const LayerWeights& W, int head, int
     }
 }
 
-__global__ void __launch_bounds__(THREADS) decoder_stack(Stack S) {
+__global__ void __launch_bounds__(THREADS) decoder_chain(Chain S) {
     extern __shared__ float probs[];   // [capacity]
     __shared__ float att_q[DIM];
     __shared__ float att_scratch[THREADS / 64];
-    __shared__ float att_parts[THREADS / (DIM / 8)][DIM];
-    __shared__ __attribute__((aligned(16))) half staged[FF];   // layer input, attention output, h2 or gate/up output
-    // the coming layer's QKV weights of slots 0..2 (the 768 tiles), loaded straight into
-    // shared memory during the previous layer's P5: held in registers across the layer
-    // loop they were spilled
-    constexpr int QKV_SLOTS = QKV_TILES / GRID;
-    __shared__ uint4 qkv_lds[QKV_SLOTS][P * 4][64];
-    __shared__ __attribute__((aligned(16))) half norms[2][HIDDEN];   // this layer's input and post-attention norms
+    __shared__ float att_parts[ROW_GROUPS][DIM];
+    __shared__ __attribute__((aligned(16))) half staged[HIDDEN];   // the phase's input vector (down: its part)
+    __shared__ __attribute__((aligned(16))) half norm[HIDDEN];     // QKV and gate/up: the RMSNorm weight
+    __shared__ PairShared pair_sh;
 
-    Barrier barrier{S.sync, S.sync + 1024, __hip_atomic_load(S.sync + 1024, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)};
-    bool record = false;
-    int mark = 0;
-    auto stamp = [&]() {
-        if (record && threadIdx.x == 0) S.stamps[blockIdx.x * 16 + mark] = __builtin_amdgcn_s_memrealtime();
-        ++mark;
-    };
-    static_assert(O_TILES == 2 * GRID, "o_proj tiles live in slots 0..1");
-    // this slot's QKV tile of the coming layer, loaded during the previous layer's P5
-    float qkv_scale[P][2];
-    auto prefetch_qkv = [&](const LayerWeights& lw, int slot, int row, int lane_col, int qkv_tile) {
-        const auto weights = rsrc(lw.qkv_w);
-        #pragma unroll
-        for (int p = 0; p < P; ++p) {
-            const int split = row + ROWS * p;
-            #pragma unroll
-            for (int c = 0; c < 4; ++c)
-                __builtin_amdgcn_raw_ptr_buffer_load_lds(
-                    weights, (__attribute__((address_space(3))) void*)&qkv_lds[slot][p * 4 + c][0], 16,
-                    ((((qkv_tile * 4 + c) * SPLITS + split) * COLUMNS) + lane_col) * 16, 0, 0, STREAM);
-            #pragma unroll
-            for (int j = 0; j < 2; ++j)
-                qkv_scale[p][j] = load_half<STREAM>(lw.qkv_s, (split / 2) * QKV_N + (qkv_tile * COLUMNS + lane_col) * 2 + j);
-        }
-    };
-    {
-        const int slot = threadIdx.x / 64, lane = threadIdx.x % 64, qkv_tile = blockIdx.x + GRID * slot;
-        if (qkv_tile < QKV_TILES) prefetch_qkv(S.layers[0], slot, lane / COLUMNS, lane % COLUMNS, qkv_tile);
-    }
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");   // P1's stage barrier then publishes it
+    const int layer = blockIdx.x / PER_LAYER;
+    int k = blockIdx.x % PER_LAYER, phase = 0;
+    while (k >= BLOCKS[phase]) k -= BLOCKS[phase++];
+    const int ph = layer * PHASES + phase;
+    const unsigned epoch = load4(S.signal, 0) + 1;
+    if (S.stamps && threadIdx.x == 0) S.stamps[blockIdx.x * 3] = __builtin_amdgcn_s_memrealtime();
+    const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64;
+    const int lane_col = lane % COLUMNS;
+    const int pair = wave / 2, w2 = wave % 2, row = 16 * w2 + lane / COLUMNS;   // projection pairs
+    const bool leads = w2 == 0 && lane < COLUMNS;   // lanes holding a pair's totals
+    const LayerWeights& W = S.layers[layer];
+    const half* h_in = layer == 0 ? S.input : S.h_mid[(layer - 1) & 1];
+    half* h_out = layer == S.count - 1 ? S.output : S.h_mid[layer & 1];
+    const bool last = layer == S.count - 1 && phase == PHASES - 1;
 
-    for (int layer = 0; layer < S.count; ++layer) {
-        // thread indices from an opaque copy of the thread id, taken again at every phase:
-        // else the compiler computes every index and offset of every phase up front (out of
-        // the loop, or at the top of the layer) and spills them
-        int tid, lane, lane_col, row;
-        auto refresh = [&]() {
-            tid = threadIdx.x;
-            asm volatile("" : "+v"(tid));
-            lane = tid % 64;
-            lane_col = lane % COLUMNS;
-            row = lane / COLUMNS;
-        };
-        refresh();
-        const int slot = __builtin_amdgcn_readfirstlane(tid / 64);
-        auto item = [&](int round) { return (int)blockIdx.x + GRID * (slot + SLOTS * round); };
-        const int qkv_tile = item(0);
-        const LayerWeights& W = S.layers[layer];
-        const half* h_in = layer == 0 ? S.input : S.h_mid[(layer - 1) & 1];
-        half* h_out = layer == S.count - 1 ? S.output : S.h_mid[layer & 1];
-        record = S.stamps && layer == S.stamp_layer;
-        mark = 0;
-        stamp();
-
-        // ---- P1: QKV + input norm + RoPE --------------------------------------------------
-        stage(norms[0], W.input_norm, HIDDEN, tid);
-        stage(norms[1], W.post_norm, HIDDEN, tid);
+    if (phase == 0) {   // ---- QKV + input norm + RoPE ------------------------------------------
+        const int tile = k * PAIRS + pair;
+        TileWeights tw;
+        tw.load<2>(W.qkv_w, W.qkv_s, QKV_N, tile, row, lane_col);
+        if (layer > 0) wait_phase(S, ph - 1, epoch);
+        stage<PLAIN>(norm, W.input_norm, HIDDEN, tid);
         stage(staged, h_in, HIDDEN, tid);
-        if (qkv_tile < QKV_TILES) {
-            const float inv = rms_inv(staged, row, lane_col, S.eps);
-            float total[2];
-            TileWeights tw;
-            #pragma unroll
-            for (int p = 0; p < P; ++p) {
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) tw.w[p][c] = qkv_lds[slot][p * 4 + c][lane];
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) tw.scale[p][j] = qkv_scale[p][j];
-            }
-            project_tile<2>(tw, staged, norms[0], inv, W.t_qkv, row, lane_col, total);
-            if (lane < COLUMNS) {
-                const int col = (qkv_tile * COLUMNS + lane_col) * 2;
-                const half a = __float2half(total[0]), b = __float2half(total[1]);
-                const int pos = (int)*S.position, cache_slot = (int)*S.slot;
-                if (col >= 5120) {   // value: no rotation
-                    const int vv = col - 5120;
-                    const int index = ((vv / DIM) * S.capacity + cache_slot) * DIM + vv % DIM;
-                    store4(W.values, index * 2, pack(a, b));
-                } else {
-                    const bool key = col >= 4096;
-                    const int relative = key ? col - 4096 : col, d = (relative % DIM) / 2;
-                    const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
-                    auto mul = [](half x, half y) {   // keep each product at fp16, as the unfused path
-                        unsigned bits = __half_as_ushort(__hmul(x, y));
-                        asm volatile("" : "+v"(bits));
-                        return __ushort_as_half(static_cast<unsigned short>(bits));
-                    };
-                    const half u = __hsub(mul(a, c), mul(b, s)), w = __hadd(mul(b, c), mul(a, s));
-                    const int base = key ? ((relative / DIM) * S.capacity + cache_slot) * DIM : (relative / DIM) * DIM;
-                    half* dest = key ? W.keys : S.q_buf;
-                    store2(dest, (base + d) * 2, __half_as_ushort(u));
-                    store2(dest, (base + d + 64) * 2, __half_as_ushort(w));
-                }
+        float total[2];
+        project_pair<2>(tw, staged, norm, S.eps, W.t_qkv, pair, w2, row, lane_col, pair_sh, total);
+        if (leads) {
+            const int col = (tile * COLUMNS + lane_col) * 2;
+            const half a = __float2half(total[0]), b = __float2half(total[1]);
+            const int pos = (int)*S.position, cache_slot = (int)*S.slot;
+            if (col >= 5120) {   // value: no rotation
+                const int vv = col - 5120;
+                const int index = ((vv / DIM) * S.capacity + cache_slot) * DIM + vv % DIM;
+                store4(W.values, index * 2, pack(a, b));
+            } else {
+                const bool key = col >= 4096;
+                const int relative = key ? col - 4096 : col, d = (relative % DIM) / 2;
+                const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
+                auto mul = [](half x, half y) {   // keep each product at fp16, as the unfused path
+                    unsigned bits = __half_as_ushort(__hmul(x, y));
+                    asm volatile("" : "+v"(bits));
+                    return __ushort_as_half(static_cast<unsigned short>(bits));
+                };
+                const half u = __hsub(mul(a, c), mul(b, s)), w = __hadd(mul(b, c), mul(a, s));
+                const int base = key ? ((relative / DIM) * S.capacity + cache_slot) * DIM : (relative / DIM) * DIM;
+                half* dest = key ? W.keys : S.q_buf;
+                store2(dest, (base + d) * 2, __half_as_ushort(u));
+                store2(dest, (base + d + 64) * 2, __half_as_ushort(w));
             }
         }
-        barrier.arrive(qkv_tile < QKV_TILES);
-        refresh();
-        // prefetch the o_proj (P3) weights of slots 0..1, the 512 tiles. Loading gate/up
-        // here as well, to stream during attention, was slower (79.1 vs 75.7 us per layer):
-        // the register buffer it holds through attention spills
-        TileWeights next;
-        if (slot < 2) next.load<2>(W.o_w, W.o_s, HIDDEN, item(0), row, lane_col);
-        stamp();
-        barrier.wait(0);
-        stamp();
-
-        // ---- P2: attention ---------------------------------------------------------------
-        refresh();
-        if (blockIdx.x < HEADS) attend_head(S, W, blockIdx.x, tid, probs, att_q, att_scratch, att_parts);
-        stamp();
-        barrier.arrive(blockIdx.x < HEADS);
-        barrier.wait(0);
-        stamp();
-
-        // ---- P3: o_proj + residual -------------------------------------------------------
-        refresh();
-        stage(staged, S.attn_buf, HIDDEN, tid, 0, 2 * 64);   // slots 0..1: their o_proj weights have landed
-        stamp();
-        if (slot < 2) {
-            const int tile = item(0);
-            float total[2];
-            project_tile<2>(next, staged, nullptr, 0.f, W.t_o, row, lane_col, total);
-            if (lane < COLUMNS) {
-                const int col = (tile * COLUMNS + lane_col) * 2;
-                const uint32_t h = load4(h_in, col * 2);
-                const half a = __hadd(__float2half(total[0]), __ushort_as_half((unsigned short)(h & 0xFFFF)));
-                const half b = __hadd(__float2half(total[1]), __ushort_as_half((unsigned short)(h >> 16)));
-                store4(S.h2_buf, col * 2, pack(a, b));
-            }
+    } else if (phase == 1) {   // ---- attention -------------------------------------------------
+        attend_head(S, W, k, ph - 1, epoch, probs, att_q, att_scratch, att_parts);
+    } else if (phase == 2) {   // ---- o_proj + residual -----------------------------------------
+        const int tile = k * PAIRS + pair;
+        TileWeights tw;
+        tw.load<2>(W.o_w, W.o_s, HIDDEN, tile, row, lane_col);
+        wait_phase(S, ph - 1, epoch);
+        stage(staged, S.attn_buf, HIDDEN, tid);
+        float total[2];
+        project_pair<2>(tw, staged, nullptr, 0.f, W.t_o, pair, w2, row, lane_col, pair_sh, total);
+        if (leads) {
+            const int col = (tile * COLUMNS + lane_col) * 2;
+            const uint32_t h = load4(h_in, col * 2);
+            const half a = __hadd(__float2half(total[0]), __ushort_as_half((unsigned short)(h & 0xFFFF)));
+            const half b = __hadd(__float2half(total[1]), __ushort_as_half((unsigned short)(h >> 16)));
+            store4(S.h2_buf, col * 2, pack(a, b));
         }
-        stamp();
-        barrier.arrive(slot < 2);
-        refresh();
-        // prefetch the gate/up (P4) weights
-        next.load<4>(W.gu_w, W.gu_s, 2 * FF, item(0), row, lane_col);
-        stamp();
-        barrier.wait(0);
-        stamp();
-
-        // ---- P4: post-attention norm + gate/up + SiLU ------------------------------------
-        refresh();
-        stage(staged, S.h2_buf, HIDDEN, tid, 2 * 64, THREADS - 2 * 64);
-        stamp();
-        {
-            const int tile = item(0);
-            const float inv = rms_inv(staged, row, lane_col, S.eps);
-            float total[4];
-            project_tile<4>(next, staged, norms[1], inv, W.t_gu, row, lane_col, total);
-            stamp();
-            if (lane < COLUMNS) {
-                const int col = (tile * COLUMNS + lane_col) * 4;
-                half o[2];
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const half g = __float2half(total[2 * j]), u = __float2half(total[2 * j + 1]);
-                    const float a = __half2float(g);
-                    o[j] = __hmul(__float2half(a / (1.f + expf(-a))), u);
-                }
-                store4(S.g_buf, col, pack(o[0], o[1]));   // outputs col / 2 and col / 2 + 1
-            }
-        }
-        barrier.arrive(true);
-        refresh();
-        // prefetch down (P5) weights, two items per slot and two splits of each per lane,
-        // then the next layer's QKV tile
-        uint4 dn_w[2][2][4];
-        float dn_s[2][2][2];
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int it = item(r), dtile = it / DN_PARTS, part = it % DN_PARTS;
-            const int col = (dtile * COLUMNS + lane_col) * 2;
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int split = part * DN_PART_SPLITS + row + ROWS * p;
-                #pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    dn_w[r][p][c] = load16<STREAM>(W.dn_w, ((((dtile * 4 + c) * DN_SPLITS + split) * COLUMNS) + lane_col) * 16);
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) dn_s[r][p][j] = load_half<STREAM>(W.dn_s, (split / 2) * HIDDEN + col + j);
-            }
-        }
-        if (layer + 1 < S.count && qkv_tile < QKV_TILES)   // waited for at the end-of-layer barrier
-            prefetch_qkv(S.layers[layer + 1], slot, row, lane_col, qkv_tile);
-        stamp();
-        barrier.wait(0);
-        stamp();
-
-        // ---- P5: down, 7 parts per output tile; the last part to finish completes the tile
-        refresh();
-        stage(staged, S.g_buf, FF, tid);
-        stamp();
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int it = item(r), dtile = it / DN_PARTS, part = it % DN_PARTS;
-            const int col = (dtile * COLUMNS + lane_col) * 2;
-            float d[2] = {};
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                float v[16];
-                load_split(staged, part * DN_PART_SPLITS + row + ROWS * p, lane_col, v);
-                int q[16], qs, acc[2] = {};
-                float s;
-                quantize_split(v, W.t_dn, q, s, qs);
-                dot_split<2>(dn_w[r][p], q, acc);
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) d[j] += (float)(acc[j] - 8 * qs) * s * dn_s[r][p][j];
-            }
+    } else if (phase == 3) {   // ---- post-attention norm + gate/up + SiLU ----------------------
+        const int tile = k * PAIRS + pair;
+        TileWeights tw;
+        tw.load<4>(W.gu_w, W.gu_s, 2 * FF, tile, row, lane_col);
+        wait_phase(S, ph - 1, epoch);
+        stage<PLAIN>(norm, W.post_norm, HIDDEN, tid);
+        stage(staged, S.h2_buf, HIDDEN, tid);
+        float total[4];
+        project_pair<4>(tw, staged, norm, S.eps, W.t_gu, pair, w2, row, lane_col, pair_sh, total);
+        if (leads) {
+            const int col = (tile * COLUMNS + lane_col) * 4;
+            half o[2];
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                #pragma unroll
-                for (int o = COLUMNS; o < 64; o *= 2) d[j] += __shfl_xor(d[j], o, 64);
+                const half g = __float2half(total[2 * j]), u = __float2half(total[2 * j + 1]);
+                const float a = __half2float(g);
+                o[j] = __hmul(__float2half(a / (1.f + expf(-a))), u);
             }
-            if (lane < COLUMNS) {
-                store4(S.dn_part, (part * HIDDEN + col) * 4, __float_as_uint(d[0]));
-                store4(S.dn_part, (part * HIDDEN + col + 1) * 4, __float_as_uint(d[1]));
-                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");   // the part stores are acknowledged
-                int last = 0;
-                if (lane == 0)
-                    last = __hip_atomic_fetch_add(&S.tickets[dtile], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
-                           == DN_PARTS - 1;
-                last = __shfl(last, 0, 64);
-                if (last) {   // add the parts in order, then the residual h2
-                    float y0 = 0.f, y1 = 0.f;
-                    #pragma unroll
-                    for (int pp = 0; pp < DN_PARTS; ++pp) {
-                        y0 += as_float(load4(S.dn_part, (pp * HIDDEN + col) * 4));
-                        y1 += as_float(load4(S.dn_part, (pp * HIDDEN + col + 1) * 4));
-                    }
-                    const uint32_t h2 = load4(S.h2_buf, col * 2);
-                    const half a = __hadd(__float2half(y0), __ushort_as_half((unsigned short)(h2 & 0xFFFF)));
-                    const half b = __hadd(__float2half(y1), __ushort_as_half((unsigned short)(h2 >> 16)));
-                    store4(h_out, col * 2, pack(a, b));
-                    if (lane == 0) __hip_atomic_store(&S.tickets[dtile], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                }
-            }
+            store4(S.g_buf, col, pack(o[0], o[1]));   // outputs col / 2 and col / 2 + 1
         }
-        stamp();
-        if (layer + 1 < S.count) {   // the next layer reads all of h_out
-            barrier.arrive(true);
-            barrier.wait(0);
+    } else {   // ---- down: part `part` of 7 for output tile `dtile` ----------------------------------
+        // part w is wave w of the down kernel (project_waves<2, ..., 224, 7>): splits 16 w + r
+        // and 112 + 16 w + r for r = lane / 4
+        const int part = k / (DN_TILES / ITEMS), dtile = (k % (DN_TILES / ITEMS)) * ITEMS + wave, r = lane / COLUMNS;
+        const int col = (dtile * COLUMNS + lane_col) * 2;
+        constexpr int HALF_SPLITS = DN_SPLITS / 2;   // 112
+        uint4 dn_w[2][4];
+        float dn_s[2][2];
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int split = 16 * part + r + HALF_SPLITS * p;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                dn_w[p][c] = load16<STREAM>(W.dn_w, ((((dtile * 4 + c) * DN_SPLITS + split) * COLUMNS) + lane_col) * 16);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) dn_s[p][j] = load_half<STREAM>(W.dn_s, (split / 2) * HIDDEN + col + j);
+        }
+        wait_phase(S, ph - 1, epoch);
+        // staged: splits 16 part .. + 16, then 112 + 16 part .. + 16
+        for (int i = tid; i < 2 * 16 * BLOCK_K / 8; i += THREADS) {
+            const int p = i / (16 * BLOCK_K / 8), within = i % (16 * BLOCK_K / 8);
+            reinterpret_cast<uint4*>(staged)[i] = load16(S.g_buf, ((16 * part + HALF_SPLITS * p) * BLOCK_K + within * 8) * 2);
+        }
+        __syncthreads();
+        float d[2] = {};
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            float v[16];
+            load_split(staged, r + 16 * p, lane_col, v);
+            int q[16], qs, acc[2] = {};
+            float s;
+            quantize_split(v, W.t_dn, q, s, qs);
+            dot_split<2>(dn_w[p], q, acc);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) d[j] += (float)(acc[j] - 8 * qs) * s * dn_s[p][j];
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int o = COLUMNS; o < 64; o *= 2) d[j] += __shfl_xor(d[j], o, 64);
+        }
+        if (lane < COLUMNS) {
+            store4(S.dn_part, (part * HIDDEN + col) * 4, __float_as_uint(d[0]));
+            store4(S.dn_part, (part * HIDDEN + col + 1) * 4, __float_as_uint(d[1]));
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");   // the part stores are acknowledged
+            int is_last = 0;
+            if (lane == 0)
+                is_last = __hip_atomic_fetch_add(&S.tickets[dtile], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) ==
+                          DN_PARTS - 1;
+            is_last = __shfl(is_last, 0, 64);
+            if (is_last) {   // add the parts in order, then the residual h2
+                float y0 = 0.f, y1 = 0.f;
+                #pragma unroll
+                for (int pp = 0; pp < DN_PARTS; ++pp) {
+                    y0 += as_float(load4(S.dn_part, (pp * HIDDEN + col) * 4));
+                    y1 += as_float(load4(S.dn_part, (pp * HIDDEN + col + 1) * 4));
+                }
+                const uint32_t h2 = load4(S.h2_buf, col * 2);
+                const half a = __hadd(__float2half(y0), __ushort_as_half((unsigned short)(h2 & 0xFFFF)));
+                const half b = __hadd(__float2half(y1), __ushort_as_half((unsigned short)(h2 >> 16)));
+                store4(h_out, col * 2, pack(a, b));
+                if (lane == 0) __hip_atomic_store(&S.tickets[dtile], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
         }
     }
+    finish_phase(S, ph, k, BLOCKS[phase], epoch, last);
 }
 
 }  // namespace
 
 // The per-layer weights, norms, KV caches and thresholds of a decoder stack as a device
-// table for decoder_stack. Weights: W4A8 packed (sparse_int4_ext_wave64_direct.pack_weights);
+// table for decoder_chain. Weights: W4A8 packed (sparse_int4_ext_wave64_direct.pack_weights);
 // caches: static [1, 8, capacity, 128]; thresholds: [layers, 4] (qkv, o, gate/up, down).
 torch::Tensor pack_layers(std::vector<torch::Tensor> qkv_w, std::vector<torch::Tensor> qkv_s,
                           std::vector<torch::Tensor> o_w, std::vector<torch::Tensor> o_s,
@@ -661,29 +639,37 @@ torch::Tensor pack_layers(std::vector<torch::Tensor> qkv_w, std::vector<torch::T
     return host.to(qkv_w[0].device());
 }
 
-// Runs every layer of `table` on h_in in one persistent launch and returns the last layer's
-// output. scratch (int32, >= 64 Ki elements) holds the barrier words, tickets and
-// intermediate vectors; keep it and pass it to every call. stamps (int64 [256 * 16]):
-// per-workgroup phase timestamps of layer stamp_layer.
-torch::Tensor decoder_stack_forward(torch::Tensor h_in, torch::Tensor table, int64_t capacity, double eps,
+// scratch layout (bytes): tickets 4 KB | q 8 KB | attn 8 KB | h2 8 KB | g 28 KB | parts 112 KB |
+// two 8 KB residual buffers | signal words
+constexpr int64_t TICKETS = 0, Q = 4096, ATTN = Q + 8192, H2 = ATTN + 8192, G = H2 + 8192, PARTS = G + 28672,
+                  MID = PARTS + DN_PARTS * HIDDEN * 4, SIGNAL = MID + 2 * HIDDEN * 2;
+
+// Bytes of int32 scratch decoder_chain needs (any table of up to 32 layers). Zero it once and
+// keep it: its counters carry over from launch to launch.
+int64_t chain_scratch_bytes() { return SIGNAL + SIGNAL_WORDS * 4; }
+
+// Runs every layer of `table` on h_in in one launch and returns the last layer's output.
+// scratch: int32, chain_scratch_bytes() bytes, zeroed once and kept across calls. stamps
+// (int64, 3 per block): when given, each block's start, inputs-ready and done times.
+torch::Tensor decoder_chain_forward(torch::Tensor h_in, torch::Tensor table, int64_t capacity, double eps,
                                     torch::Tensor cos, torch::Tensor sin, torch::Tensor position,
                                     torch::Tensor cache_slot, torch::Tensor scratch,
-                                    std::optional<torch::Tensor> stamps, int64_t stamp_layer) {
+                                    std::optional<torch::Tensor> stamps) {
     TORCH_CHECK(h_in.is_cuda() && h_in.scalar_type() == torch::kHalf && h_in.numel() == HIDDEN && h_in.is_contiguous(),
                 "expected a contiguous fp16 hidden state of 4096");
     TORCH_CHECK(table.is_cuda() && table.scalar_type() == torch::kUInt8 && table.numel() % sizeof(LayerWeights) == 0,
                 "expected a table from pack_layers");
-    // scratch layout (bytes): sync 8 KB | tickets 4 KB | q 8 KB | attn 8 KB | h2 8 KB | g 28 KB |
-    // parts 112 KB | two 8 KB residual buffers
-    constexpr int64_t PARTS = 65536, MID = PARTS + DN_PARTS * HIDDEN * 4, END = MID + 2 * HIDDEN * 2;
-    TORCH_CHECK(scratch.is_cuda() && scratch.scalar_type() == torch::kInt32 && scratch.numel() * 4 >= END,
-                "scratch too small");
+    const int count = (int)(table.numel() / sizeof(LayerWeights));
+    TORCH_CHECK(count <= MAX_LAYERS, "at most 32 layers");
+    TORCH_CHECK(scratch.is_cuda() && scratch.scalar_type() == torch::kInt32 &&
+                scratch.numel() * 4 >= chain_scratch_bytes(), "scratch smaller than chain_scratch_bytes()");
+    TORCH_CHECK(capacity <= 8192, "cache capacity above 8192 positions");
     const c10::cuda::CUDAGuard guard(h_in.device());
     auto h_out = torch::empty_like(h_in);
     auto base = reinterpret_cast<char*>(scratch.data_ptr());
-    Stack S;
+    Chain S;
     S.layers = reinterpret_cast<const LayerWeights*>(table.data_ptr());
-    S.count = (int)(table.numel() / sizeof(LayerWeights));
+    S.count = count;
     S.capacity = (int)capacity;
     S.input = reinterpret_cast<const half*>(h_in.data_ptr<at::Half>());
     S.output = reinterpret_cast<half*>(h_out.data_ptr<at::Half>());
@@ -692,27 +678,28 @@ torch::Tensor decoder_stack_forward(torch::Tensor h_in, torch::Tensor table, int
     S.sin = reinterpret_cast<const half*>(sin.data_ptr<at::Half>());
     S.position = position.data_ptr<int64_t>();
     S.slot = cache_slot.data_ptr<int64_t>();
-    S.sync = reinterpret_cast<unsigned*>(base);
-    S.tickets = reinterpret_cast<unsigned*>(base + 8192);
-    S.q_buf = reinterpret_cast<half*>(base + 12288);
-    S.attn_buf = reinterpret_cast<half*>(base + 20480);
-    S.h2_buf = reinterpret_cast<half*>(base + 28672);
-    S.g_buf = reinterpret_cast<half*>(base + 36864);
+    S.tickets = reinterpret_cast<unsigned*>(base + TICKETS);
+    S.q_buf = reinterpret_cast<half*>(base + Q);
+    S.attn_buf = reinterpret_cast<half*>(base + ATTN);
+    S.h2_buf = reinterpret_cast<half*>(base + H2);
+    S.g_buf = reinterpret_cast<half*>(base + G);
     S.dn_part = reinterpret_cast<float*>(base + PARTS);
     S.h_mid[0] = reinterpret_cast<half*>(base + MID);
     S.h_mid[1] = reinterpret_cast<half*>(base + MID + HIDDEN * 2);
+    S.signal = reinterpret_cast<unsigned*>(base + SIGNAL);
+    TORCH_CHECK(!stamps || stamps->numel() >= (int64_t)count * PER_LAYER * 3, "stamps: int64 [3 per block]");
     S.stamps = stamps ? reinterpret_cast<unsigned long long*>(stamps->data_ptr()) : nullptr;
-    S.stamp_layer = (int)stamp_layer;
-    decoder_stack<<<GRID, THREADS, capacity * sizeof(float), at::cuda::getCurrentCUDAStream()>>>(S);
+    decoder_chain<<<count * PER_LAYER, THREADS, capacity * sizeof(float), at::cuda::getCurrentCUDAStream()>>>(S);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return h_out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("pack_layers", &pack_layers, "Device table of per-layer weights, caches and thresholds for decoder_stack");
-    m.def("decoder_stack", &decoder_stack_forward,
-          "Mistral-7B decoder layers (W4A8, batch 1, single token) in one persistent launch",
+    m.def("pack_layers", &pack_layers, "Device table of per-layer weights, caches and thresholds for decoder_chain");
+    m.def("chain_scratch_bytes", &chain_scratch_bytes, "Scratch bytes decoder_chain needs");
+    m.def("decoder_chain", &decoder_chain_forward,
+          "Mistral-7B decoder layers (W4A8, batch 1, single token) in one launch ordered by block index",
           pybind11::arg("h_in"), pybind11::arg("table"), pybind11::arg("capacity"), pybind11::arg("eps"),
           pybind11::arg("cos"), pybind11::arg("sin"), pybind11::arg("position"), pybind11::arg("cache_slot"),
-          pybind11::arg("scratch"), pybind11::arg("stamps") = std::nullopt, pybind11::arg("stamp_layer") = 0);
+          pybind11::arg("scratch"), pybind11::arg("stamps") = std::nullopt);
 }

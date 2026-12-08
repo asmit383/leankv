@@ -10,6 +10,9 @@
 //   3. values: 16 lanes cover a value row with 16-byte loads (coalesced), the 64 row
 //      groups take every 64th position, and the groups combine in shared memory in two
 //      steps (8 x 8).
+// The query, the first pass of keys and the first V_PREFETCH passes of values (256
+// positions) are all loaded before anything waits, so short caches cost one memory round
+// trip instead of three.
 // Positions after cache_position are never read: the causal mask of a static cache.
 // Output layout matches the query: [heads * head_dim], head h reads KV head h / groups.
 
@@ -34,6 +37,7 @@ constexpr int WAVES = THREADS / WAVE;
 constexpr int SCORE_LANES = 4;                 // threads per cache position in the scores
 constexpr int ROW_LANES = DIM / 8;             // lanes per value row, 8 dims (16 bytes) each
 constexpr int ROW_GROUPS = THREADS / ROW_LANES;
+constexpr int V_PREFETCH = 4;                  // value passes loaded up front: 4 x 64 positions
 
 __device__ __forceinline__ float block_reduce(float v, float *scratch, bool is_max) {
     for (int offset = WAVE / 2; offset > 0; offset /= 2) {
@@ -60,20 +64,38 @@ attend(half *__restrict__ out, const half *__restrict__ query, const half *__res
 
     const int tid = threadIdx.x, head = blockIdx.x, kv = head / groups;
     const int n = min((int)cache_position[0] + 1, capacity);
+    const half *k_head = keys + (size_t)kv * capacity * DIM;
+    const int sub = tid % SCORE_LANES, lane = tid % ROW_LANES, group = tid / ROW_LANES;
+    const half *v_head = values + (size_t)kv * capacity * DIM + lane * 8;
+    // every load the first passes need, before any wait
+    const int first = tid / SCORE_LANES;
+    uint4 k_first[DIM / SCORE_LANES / 8] = {};
+    if (first < n) {
+        const uint4 *row = reinterpret_cast<const uint4 *>(k_head + (size_t)first * DIM + sub * (DIM / SCORE_LANES));
+#pragma unroll
+        for (int c = 0; c < DIM / SCORE_LANES / 8; ++c) k_first[c] = row[c];
+    }
+    uint4 v_first[V_PREFETCH] = {};
+#pragma unroll
+    for (int i = 0; i < V_PREFETCH; ++i) {
+        const int t = group + i * ROW_GROUPS;
+        if (t < n) v_first[i] = *reinterpret_cast<const uint4 *>(v_head + (size_t)t * DIM);
+    }
     if (tid < DIM) q[tid] = __half2float(query[head * DIM + tid]);
     __syncthreads();
 
     // 1. scores: thread (position, sub) dots dimensions sub * 32 .. + 32
-    const half *k_head = keys + (size_t)kv * capacity * DIM;
-    const int sub = tid % SCORE_LANES;
     float local_max = -INFINITY;
-    for (int t = tid / SCORE_LANES; t < n; t += THREADS / SCORE_LANES) {
-        const uint4 *row = reinterpret_cast<const uint4 *>(k_head + (size_t)t * DIM + sub * (DIM / SCORE_LANES));
+    for (int t = first; t < n; t += THREADS / SCORE_LANES) {
+        uint4 raw[DIM / SCORE_LANES / 8];
+#pragma unroll
+        for (int c = 0; c < DIM / SCORE_LANES / 8; ++c)
+            raw[c] = t == first ? k_first[c]
+                                : reinterpret_cast<const uint4 *>(k_head + (size_t)t * DIM + sub * (DIM / SCORE_LANES))[c];
         float dot = 0.f;
 #pragma unroll
         for (int c = 0; c < DIM / SCORE_LANES / 8; ++c) {
-            const uint4 raw = row[c];
-            const half2 *h = reinterpret_cast<const half2 *>(&raw);
+            const half2 *h = reinterpret_cast<const half2 *>(&raw[c]);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float2 f = __half22float2(h[j]);
@@ -99,11 +121,8 @@ attend(half *__restrict__ out, const half *__restrict__ query, const half *__res
     const float total = block_reduce(local_sum, scratch, false);   // also orders the probs writes
 
     // 3. values: lanes own 8 dimensions, row groups own every ROW_GROUPS-th position
-    const int lane = tid % ROW_LANES, group = tid / ROW_LANES;
-    const half *v_head = values + (size_t)kv * capacity * DIM + lane * 8;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int t = group; t < n; t += ROW_GROUPS) {
-        const uint4 raw = *reinterpret_cast<const uint4 *>(v_head + (size_t)t * DIM);
+    auto accumulate = [&](const uint4 &raw, int t) {
         const half2 *h = reinterpret_cast<const half2 *>(&raw);
         const float p = probs[t];
 #pragma unroll
@@ -112,7 +131,14 @@ attend(half *__restrict__ out, const half *__restrict__ query, const half *__res
             acc[2 * j] += p * f.x;
             acc[2 * j + 1] += p * f.y;
         }
+    };
+#pragma unroll
+    for (int i = 0; i < V_PREFETCH; ++i) {
+        const int t = group + i * ROW_GROUPS;
+        if (t < n) accumulate(v_first[i], t);
     }
+    for (int t = group + V_PREFETCH * ROW_GROUPS; t < n; t += ROW_GROUPS)
+        accumulate(*reinterpret_cast<const uint4 *>(v_head + (size_t)t * DIM), t);
 #pragma unroll
     for (int j = 0; j < 8; ++j) parts[group][lane * 8 + j] = acc[j];
     __syncthreads();

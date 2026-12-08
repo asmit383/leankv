@@ -1,6 +1,17 @@
 # One launch for all 32 layers: the persistent decoder kernel
 
-Status: **correct, not yet faster.** 75.7 µs per layer against 56.6 µs for the five-kernel path, so it is not wired into decode. Code: [`decode_layer.cu`](../leankv/teal/kernels/cuda/decode_layer.cu), test and timing: [`test_decode_layer.py`](../leankv/teal/kernels/cuda/test_decode_layer.py).
+Status: **correct, not yet faster.** The current version runs every phase of every layer in one ordinary launch ordered by block index (below): 58.6 µs per layer against 57.6 µs for the five-kernel path on the same box, so it is not wired into decode. Code: [`decode_layer.cu`](../leankv/teal/kernels/cuda/decode_layer.cu), test and timing: [`test_decode_layer.py`](../leankv/teal/kernels/cuda/test_decode_layer.py).
+
+## Current version: one launch ordered by block index
+
+Blocks are laid out phase after phase, layer after layer (QKV 384, attention 32, o_proj 256, gate/up 896, down 896 per layer). A block issues its weight loads, then waits until the previous phase is complete, and only ever waits on lower-indexed blocks, which the hardware dispatches first, so there is no grid barrier and no deadlock. Completion is a two-level counter (64 sub-counters on separate lines, then one) whose finisher writes 16 copies of a done flag 4 KB apart; nothing is reset between tokens.
+
+- Probe with the same tiles and dependencies but no arithmetic ([`bench_chain.hip`](../leankv/teal/kernels/cuda/bench_chain.hip)): 30.2 µs per layer, 3.6 TB/s. Two traps on the way: one counter for all producers (16.9 ms per token), and release atomics, which write back the whole L2 (9.3 ms).
+- Real kernel: one layer is bit-identical to the five-kernel path (projections use the same two-wave split and summation order; down uses the down kernel's seven wave parts). 32 layers in one launch equal 32 one-layer launches bit for bit; against the five-kernel chain they differ by 1.4e-2 relative after 32 layers, from attention's different summation order.
+- Where the 58.6 µs go, from the last block of one phase to the end of the next: QKV 8.1, attention 11.0, o_proj 5.5, gate/up 20.2, down 13.5. Each hand-off itself is 1.1 to 2.9 µs. The kernel uses 161 VGPRs (3 waves per SIMD), so too few later blocks are resident to have their weights in flight when a phase starts; gate/up and down then stream at 3 and 2.2 TB/s.
+- Next: fewer registers (more resident blocks), and attention split over more blocks.
+
+## Earlier version: persistent workgroups with grid barriers
 
 ## Why
 

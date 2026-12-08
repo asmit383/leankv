@@ -95,8 +95,8 @@ __global__ void __launch_bounds__(WAVES * 64) barriers(unsigned* sync, int n) {
                 if (lane == 0) gstore(sync + blockIdx.x, gen);
                 if (blockIdx.x == 0) {
                     const auto r = __builtin_amdgcn_make_buffer_rsrc(sync, 0, 0x7fffffff, 0x00020000);
-                    for (;;) {
-                        const auto v = __builtin_amdgcn_raw_buffer_load_b128(r, lane * 16, 0, 1 | 16);
+                    for (;;) {   // bit 31 of aux: volatile, so the load is not hoisted out of the loop
+                        const auto v = __builtin_amdgcn_raw_buffer_load_b128(r, lane * 16, 0, 1 | 16 | (1u << 31));
                         if (__all(v[0] == gen && v[1] == gen && v[2] == gen && v[3] == gen)) break;
                     }
                     if (lane == 0) gstore(sync + 1024, gen);

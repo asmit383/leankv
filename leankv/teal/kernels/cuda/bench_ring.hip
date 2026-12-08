@@ -78,7 +78,7 @@ __device__ __forceinline__ void asm_store(int* p, int v) {
 // MODE 0: the design. 1: loaders only, ignoring the ring flags (the stream structure alone).
 // 2: compute only, every page reported as landed (the consumer loop alone). 1 and 2 fail
 // the data check by construction.
-template <int L, int C, int R, int D, int ALU, bool BARRIERS, int MODE = 0>
+template <int L, int C, int R, int D, int ALU, bool BARRIERS, int MODE = 0, bool FAST = true>
 __global__ void __launch_bounds__((L + C) * 64) ring(const char* buf, unsigned* sync, unsigned* out) {
     static_assert(D >= 1 && D <= 63, "vmcnt holds 63");
     __shared__ uint4 pages[R][64];
@@ -100,20 +100,35 @@ __global__ void __launch_bounds__((L + C) * 64) ring(const char* buf, unsigned* 
                 if (lane == 0) asm_store(&landed[wave], n);
             }
         };
-        for (int g = wave; g < TOTAL_PAGES; g += L) {
+        auto issue = [&](int g, const char* page) {
             const int s = g % R;
             if (MODE == 0 && asm_load(&done[s]) != g - R) {   // ring full: publish everything, then wait
                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
                 publish(issued);
                 while (asm_load(&done[s]) != g - R) __builtin_amdgcn_s_sleep(1);
             }
-            __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc(page_address(buf, g)),
-                                                     (__attribute__((address_space(3))) void*)&pages[s][0], 16,
-                                                     lane * 16, 0, 0, STREAM);
+            __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc(page), (__attribute__((address_space(3))) void*)&pages[s][0],
+                                                     16, lane * 16, 0, 0, STREAM);
             if (++issued > D) {
                 asm volatile("s_waitcnt vmcnt(%0)" ::"n"(D) : "memory");
                 publish(issued - D);
             }
+        };
+        if (FAST) {   // pages wave, wave + L, ... walked tile by tile: no division per page
+            static_assert(8 % L == 0, "every tile is a multiple of 8 pages");
+            for (int layer = 0; layer < LAYERS; ++layer) {
+                const char* lbase = buf + layer * LAYER_BYTES;
+                #pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    for (int t = 0; t < TILES_PER_CU[m]; ++t) {
+                        const char* tile = lbase + MAT_OFFSET[m] + (long long)(blockIdx.x + GRID * t) * TILE_PAGES[m] * PAGE;
+                        const int g0 = layer * PAGES_PER_LAYER + FIRST_PAGE[m] + t * TILE_PAGES[m];
+                        for (int p = wave; p < TILE_PAGES[m]; p += L) issue(g0 + p, tile + p * PAGE);
+                    }
+                }
+            }
+        } else {
+            for (int g = wave; g < TOTAL_PAGES; g += L) issue(g, page_address(buf, g));
         }
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         publish(issued);
@@ -221,18 +236,18 @@ int main() {
         std::printf("%-44s %7.1f us  %5.2f TB/s  %s\n", name, ms[ms.size() / 2] * 1e3,
                     BYTES / (ms[ms.size() / 2] * 1e-3) / 1e12, ok ? "data ok" : "DATA WRONG");
     };
-#define RING(L, C, R, D, ALU, B)                                                              \
-    run("L=" #L " C=" #C " ring " #R " KB  depth " #D "  alu " #ALU "  barriers " #B,           \
-        ring<L, C, R, D, ALU, B>, (L + C) * 64);
-#define MODE(L, C, R, D, ALU, B, M)                                                           \
-    run("mode " #M " L=" #L " C=" #C " ring " #R " depth " #D " alu " #ALU " barriers " #B,      \
-        ring<L, C, R, D, ALU, B, M>, (L + C) * 64);
-    RING(4, 8, 128, 16, 0, false)
-    MODE(4, 8, 128, 16, 0, false, 1)
-    MODE(8, 8, 150, 15, 0, false, 1)
-    MODE(4, 8, 128, 16, 0, false, 2)
-    MODE(4, 8, 128, 16, 0, true, 2)
-    MODE(4, 8, 128, 16, 32, true, 2)
-    MODE(4, 12, 128, 16, 0, false, 2)
+#define RUN(L, C, R, D, ALU, B, M, F)                                                         \
+    run("mode " #M " fast " #F " L=" #L " C=" #C " ring " #R " d" #D " alu " #ALU " bar " #B,    \
+        ring<L, C, R, D, ALU, B, M, F>, (L + C) * 64);
+    // loaders alone: slow vs fast addressing
+    RUN(8, 8, 150, 15, 0, false, 1, false)
+    RUN(8, 8, 150, 15, 0, false, 1, true)
+    RUN(4, 8, 128, 31, 0, false, 1, true)
+    RUN(8, 4, 150, 15, 0, false, 1, true)
+    // the full design
+    RUN(8, 8, 150, 15, 0, false, 0, true)
+    RUN(8, 8, 150, 15, 0, true, 0, true)
+    RUN(8, 8, 150, 15, 32, true, 0, true)
+    RUN(4, 8, 128, 31, 0, true, 0, true)
     return 0;
 }
