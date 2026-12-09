@@ -59,5 +59,6 @@ python test_w4a8.py && python test_decode_attention.py && python test_decode_hea
 
 - [The full MI350X log](docs/mi350x.md): every measured step from 14 to 550.7 tokens/s, and what was tried and dropped.
 - [One launch for all 32 layers](docs/persistent-kernel.md): the persistent decoder kernel and why it is not faster yet.
+- [The 1400 tokens/s budget](docs/1400-tps.md): the bandwidth arithmetic, the four levers, and a staged plan with go/no-go gates.
 - [Activation sparsity on MI350X](docs/activation-sparsity.md): TEAL thresholds and three row-skip kernels, measured against the tiled kernel.
 - [Where it started](docs/nvidia-l4.md): CUDA against Triton on an NVIDIA L4, and the original TEAL and TurboQuant research.
