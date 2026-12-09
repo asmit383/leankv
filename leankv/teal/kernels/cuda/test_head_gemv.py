@@ -92,6 +92,13 @@ def synthetic(ext, n):
     return agree
 
 
+def pre_norm(model):
+    """Capture the input to the final RMSNorm (what the fused head actually consumes)."""
+    box = {}
+    handle = model.model.norm.register_forward_pre_hook(lambda m, inp: box.__setitem__("x", inp[0]))
+    return box, handle
+
+
 def real_model(ext, name):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -100,31 +107,41 @@ def real_model(ext, name):
     model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float16, device_map="cuda")
     W = model.lm_head.weight.detach()
     nw = model.model.norm.weight.detach()
+    eps = model.model.norm.variance_epsilon
     ids = tok("Explain memory-bound GPU kernels in detail:", return_tensors="pt").input_ids.cuda()
-    with torch.no_grad():
-        out = model(ids, output_hidden_states=True)
-        h = out.hidden_states[-1][:, -1]                     # un-normalized final state
-        ref = out.logits[:, -1].float()
 
-    xn = norm_roundings(h.reshape(-1), nw)
-    ref64 = xn.double() @ W.double().t()
-    logits = ext.head_logits_fp16(h.reshape(-1), W, nw, model.model.norm.variance_epsilon)
-    print(f"real head, last prompt token")
+    box, handle = pre_norm(model)
+    with torch.no_grad():
+        out = model(ids)
+    handle.remove()
+    h = box["x"][:, -1].reshape(-1)          # un-normalized final hidden state
+    ref = out.logits[:, -1].float()
+
+    ref64 = norm_roundings(h, nw).double() @ W.double().t()
+    logits = ext.head_logits_fp16(h, W, nw, eps)
+    print(f"real head, last prompt token (norm weight rms {nw.float().pow(2).mean().sqrt():.3f})")
     report("fp16", logits, ref64)
     stock_top1 = ref.argmax(-1).item()
     ours = logits.argmax().item()
-    print(f"  stock fp32-argmax {stock_top1}, ours {ours}, {'ok' if stock_top1 == ours else 'DIFF'}")
+    print(f"  stock argmax {stock_top1}, ours {ours}, {'ok' if stock_top1 == ours else 'DIFF'}")
+
+    # W8A16 head against the same logits
+    Wq, scales = quantize_int8(W)
+    logits8 = ext.head_logits_int8(h, Wq, scales, nw, eps)
+    report("int8 W8A16", logits8, ref64)
+    print(f"  int8 argmax vs stock: {'ok' if logits8.argmax().item() == stock_top1 else 'DIFF'}")
 
     # full-model token check across a short greedy continuation
-    Wq, scales = quantize_int8(W)
     steps = 16
     a, b = ids.clone(), ids.clone()
     with torch.no_grad():
         for _ in range(steps):
-            la = model(a).logits[:, -1].float().argmax(-1, keepdim=True)
-            hb = model(b, output_hidden_states=True).hidden_states[-1][:, -1]
-            lb = ext.head_logits_fp16(hb.reshape(-1), W, nw,
-                                      model.model.norm.variance_epsilon).argmax().view(1, 1)
+            box, handle = pre_norm(model)
+            out = model(a)
+            handle.remove()
+            la = out.logits[:, -1].argmax(-1, keepdim=True)
+            x = box["x"][:, -1].reshape(-1)
+            lb = ext.head_logits_fp16(x, W, nw, eps).argmax().view(1, 1)
             a = torch.cat([a, la], dim=1)
             b = torch.cat([b, lb], dim=1)
     same = torch.equal(a, b)

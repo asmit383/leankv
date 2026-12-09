@@ -29,9 +29,15 @@ constexpr int DIM = 128;   // head_dim
 #ifdef __HIP_PLATFORM_AMD__
 constexpr int WAVE = 64;
 __device__ __forceinline__ float wave_down(float v, int offset) { return __shfl_xor(v, offset, WAVE); }
+__device__ __forceinline__ float group_down(float v, int offset) { return __shfl_xor(v, offset, WAVE); }
 #else
 constexpr int WAVE = 32;
 __device__ __forceinline__ float wave_down(float v, int offset) { return __shfl_xor_sync(0xffffffffu, v, offset); }
+// The score loop's trip count differs between the 4-lane groups of a warp, so a full-warp mask
+// would wait for lanes that already left the loop; name only this lane's group.
+__device__ __forceinline__ float group_down(float v, int offset) {
+    return __shfl_xor_sync(0xFu << (threadIdx.x % WAVE & ~3u), v, offset);
+}
 #endif
 constexpr int WAVES = THREADS / WAVE;
 constexpr int SCORE_LANES = 4;                 // threads per cache position in the scores
@@ -104,7 +110,7 @@ attend(half *__restrict__ out, const half *__restrict__ query, const half *__res
             }
         }
 #pragma unroll
-        for (int offset = 1; offset < SCORE_LANES; offset *= 2) dot += wave_down(dot, offset);
+        for (int offset = 1; offset < SCORE_LANES; offset *= 2) dot += group_down(dot, offset);
         dot *= scale;
         if (sub == 0) probs[t] = dot;
         local_max = fmaxf(local_max, dot);
