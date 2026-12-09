@@ -18,7 +18,7 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ext_build import load_ext  # noqa: E402
+from ext_build import load_ext, quantize_head_int8  # noqa: E402
 
 K = 4096
 EPS = 1e-5
@@ -32,14 +32,6 @@ def norm_roundings(x, nw, eps=EPS):
     xn = (xf.float() * inv).half()
     xn = (xn.float() * nw.float()).half()
     return xn
-
-
-def quantize_int8(W, group=GROUP):
-    n, k = W.shape
-    Wg = W.float().reshape(n, k // group, group)
-    scale = (Wg.abs().amax(-1, keepdim=True) / 127.0).clamp_min(1e-8)
-    q = (Wg / scale).round().clamp(-127, 127).reshape(n, k)
-    return q.to(torch.int8), scale.squeeze(-1).half()
 
 
 def report(name, got, ref):
@@ -68,7 +60,7 @@ def synthetic(ext, n):
     logits = ext.head_logits_fp16(x, W, nw, EPS)
     report("fp16", logits, ref)
 
-    Wq, scales = quantize_int8(W)
+    Wq, scales = quantize_head_int8(W, GROUP)
     deq = Wq.float() * scales.float().repeat_interleave(GROUP, dim=1)
     ref8 = xn.double() @ deq.double().t()
     logits8 = ext.head_logits_int8(x, Wq.to(torch.int8), scales, nw, EPS)
@@ -126,7 +118,7 @@ def real_model(ext, name):
     print(f"  stock argmax {stock_top1}, ours {ours}, {'ok' if stock_top1 == ours else 'DIFF'}")
 
     # W8A16 head against the same logits
-    Wq, scales = quantize_int8(W)
+    Wq, scales = quantize_head_int8(W, GROUP)
     logits8 = ext.head_logits_int8(h, Wq, scales, nw, eps)
     report("int8 W8A16", logits8, ref64)
     print(f"  int8 argmax vs stock: {'ok' if logits8.argmax().item() == stock_top1 else 'DIFF'}")

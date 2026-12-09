@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ext_build import load_ext  # noqa: E402
+from ext_build import load_ext, quantize_head_int8  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--blockk", type=int, default=64)
@@ -26,6 +26,8 @@ L, CAP, GS = 32, 256, 128
 torch.manual_seed(0)
 ext = load_ext("sparse_int4_ext_wave64_direct", args.blockk)
 attn = load_ext("decode_attention")
+attn_split = load_ext("decode_attention_split")
+head_gemv = load_ext("decode_head_gemv")
 
 
 def packed(K, N):
@@ -79,6 +81,9 @@ q = (torch.randn(1, 1, 4096, device="cuda") * 0.5).half()
 kv_bytes = 2 * 8 * (args.position + 1) * 128 * 2
 total += timed(lambda: [attn.decode_attention(q, keys[i], vals[i], pos) for i in range(L)],
                f"attention @ {args.position}", kv_bytes)
+for splits in (2, 4, 8):
+    timed(lambda: [attn_split.decode_attention_split(q, keys[i], vals[i], pos, splits) for i in range(L)],
+          f"  (attention, {splits} splits per head)", kv_bytes)
 
 o = [packed(4096, 4096) for _ in range(L)]
 o_bytes = o[0][0].numel() + o[0][1].numel() * 2
@@ -106,3 +111,7 @@ def lm_head():
 L = 1   # one head, timed per call
 timed(lambda: F.linear(x, head), "lm_head fp16 (hipBLASLt)", head.numel() * 2)
 timed(lm_head, "lm_head fp16 + argmax + copy", head.numel() * 2)
+head_q, head_s = quantize_head_int8(head)
+timed(lambda: head_gemv.head_logits_fp16(x, head, norm_w, 1e-5), "lm_head fp16 GEMV + final norm", head.numel() * 2)
+timed(lambda: head_gemv.head_logits_int8(x, head_q, head_s, norm_w, 1e-5), "lm_head int8 GEMV + final norm",
+      head_q.numel() + head_s.numel() * 2)

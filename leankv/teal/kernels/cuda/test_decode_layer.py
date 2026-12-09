@@ -8,6 +8,7 @@ for one layer and for 32 layers chained in one launch. Then both are timed in a 
 
     python test_decode_layer.py
 """
+import argparse
 import os
 import sys
 
@@ -16,11 +17,15 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ext_build import load_ext  # noqa: E402
 
+ap = argparse.ArgumentParser()
+ap.add_argument("--waves-per-eu", type=int, default=0,
+                help="build decoder_chain for this many waves per SIMD (0 = compiler's choice)")
+args = ap.parse_args()
 GS, CAP, POS, L = 128, 256, 200, 32
 torch.manual_seed(0)
 direct = load_ext("sparse_int4_ext_wave64_direct", 64)
 attention = load_ext("decode_attention")
-layer_ext = load_ext("decode_layer")
+layer_ext = load_ext("decode_layer", defines={"CHAIN_WAVES_PER_EU": args.waves_per_eu} if args.waves_per_eu else None)
 
 
 def quantize(W):

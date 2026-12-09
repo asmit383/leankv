@@ -45,19 +45,21 @@ export PYTORCH_ROCM_ARCH=gfx950
 
 python bench_sparsity_ablation.py --windows 16 --repeats 3 --modes int4   # tok/s, token match, perplexity
 python test_w4a8.py && python test_decode_attention.py && python test_decode_head.py
+./run_mi350x.sh   # every test, per-operator times and the end-to-end candidates in one go
 ```
 
 | File | What |
 |---|---|
 | `sparse_int4_ext_wave64_direct.cu` | W4A8 projections and their fused epilogues, weight packing |
 | `decode_attention.cu`, `decode_head.cu` | Single-token attention; argmax and position advance |
+| `decode_attention_split.cu`, `decode_head_gemv.cu` | Candidates, not yet timed on MI350X: attention split over 2–8 workgroups per head; lm_head GEMV (FP16 or int8) with the final norm fused (`--attention-splits`, `--head`) |
 | `mistral_decode.py` | Installs the kernels into Hugging Face Mistral and captures the graph |
 | `decode_layer.cu` | Experimental persistent kernel, all layers in one launch |
 | `bench_sparsity_ablation.py`, `bench_decode_ops.py` | End-to-end and per-operator benchmarks |
 
 ## Writeups
 
-- [The full MI350X log](docs/mi350x.md): every measured step from 14 to 550.7 tokens/s, and what was tried and dropped.
+- [The full MI350X log](docs/mi350x.md): every measured step from 14 to 565.4 tokens/s, and what was tried and dropped.
 - [One launch for all 32 layers](docs/persistent-kernel.md): the persistent decoder kernel and why it is not faster yet.
 - [The 1400 tokens/s budget](docs/1400-tps.md): the bandwidth arithmetic without speculative decoding, the four levers, and a staged plan with go/no-go gates.
 - [Activation sparsity on MI350X](docs/activation-sparsity.md): TEAL thresholds and three row-skip kernels, measured against the tiled kernel.

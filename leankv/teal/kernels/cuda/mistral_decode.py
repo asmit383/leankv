@@ -1,4 +1,7 @@
-"""Fused single-token operators for the ROCm Mistral graph harness (Transformers 4.44)."""
+"""Fused single-token operators for the Mistral graph harness (Transformers 4.44).
+
+The fused norms and int4 projections are ROCm gfx950 only; the attention, lm_head and greedy
+kernels also build for NVIDIA, so the decode path can be checked on a cheap CUDA GPU."""
 from types import MethodType
 
 import torch
@@ -153,23 +156,37 @@ def _wrap_norm(norm, kernel):
 
 
 @torch.no_grad()
-def install_decode_ops(model, capacity, fuse_norms=True):
+def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, head=None):
+    """attention_splits > 1: decode_attention_split.cu with that many workgroups per head.
+    head: None keeps the stock lm_head (or the int4 head from install_int4); "fp16" or "int8"
+    runs decode_head_gemv.cu with the final RMSNorm fused in."""
     layers = model.model.layers
     first = layers[0].self_attn
     weight = model.model.norm.weight
-    if (not torch.version.hip or weight.dtype != torch.float16 or model.training
+    if (weight.dtype != torch.float16 or model.training
             or any(type(layer.self_attn) is not MistralSdpaAttention for layer in layers)
             or triton.next_power_of_2(first.head_dim) != first.head_dim):
-        raise ValueError("Fused decode requires fp16 ROCm Mistral SDPA with power-of-two head width")
+        raise ValueError("Fused decode requires fp16 Mistral SDPA with power-of-two head width")
+    if attention_splits < 1:
+        raise ValueError("attention_splits must be positive")
+    if head is not None and hasattr(model.lm_head, "_leankv_norm_head"):
+        raise ValueError("head replaces the stock lm_head; this model already has the int4 head")
     positions = torch.arange(capacity, device=weight.device).unsqueeze(0)
     cos, sin = first.rotary_emb(weight, positions)
     cos, sin = cos.contiguous(), sin.contiguous()
     from ext_build import load_ext
-    attend = load_ext("decode_attention").decode_attention if first.head_dim == 128 else None
+    attend = None
+    if first.head_dim == 128:
+        if attention_splits == 1:
+            attend = load_ext("decode_attention").decode_attention
+        else:
+            split = load_ext("decode_attention_split").decode_attention_split
+            attend = lambda query, keys, values, position: split(query, keys, values, position, attention_splits)
     for layer in layers:
         _wrap_attention(layer.self_attn, cos, sin, attend)
+    norm_head = _gemv_head(model, head) if head is not None else None
     # The fp32 reduction order in this kernel matches the ROCm 2.9.1 torch build.
-    arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0]
+    arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0] if torch.version.hip else ""
     if arch == "gfx950" and weight.numel() == 4096 and torch.__version__.split("+")[0] == "2.9.1":
         norm_ext = load_ext("mistral_rmsnorm_gfx950")
         rms = norm_ext.rms
@@ -181,18 +198,35 @@ def install_decode_ops(model, capacity, fuse_norms=True):
                 _wrap_layer(layer, norm_ext.add_rms, fused)
             _wrap_norm(layer.input_layernorm, rms)
             _wrap_norm(layer.post_attention_layernorm, rms)
-        head = getattr(model.lm_head, "_leankv_norm_head", None)
-        if fuse_norms and head is not None:
-            _fuse_final_norm(model, head)
-        else:
+        if norm_head is None and fuse_norms:
+            norm_head = getattr(model.lm_head, "_leankv_norm_head", None)
+        if norm_head is None:
             _wrap_norm(model.model.norm, rms)
+    if norm_head is not None:
+        _fuse_final_norm(model, norm_head)
     if attend is not None:
         _skip_decode_mask(model.model)
     model._leankv_greedy_advance = load_ext("decode_head").greedy_advance
 
 
+def _gemv_head(model, kind):
+    """Decode-only lm_head on decode_head_gemv.cu: a streaming GEMV over fp16 weights, or W8A16
+    int8 weights with one scale per row and 128 inputs, with the final RMSNorm fused in."""
+    from ext_build import load_ext, quantize_head_int8
+    ext = load_ext("decode_head_gemv")
+    norm = model.model.norm
+    weight = model.lm_head.weight.detach().contiguous()
+    eps = norm.variance_epsilon
+    if kind == "fp16":
+        return lambda x, _norm: ext.head_logits_fp16(x, weight, norm.weight, eps).view(1, 1, -1)
+    if kind == "int8":
+        q, scales = quantize_head_int8(weight)
+        return lambda x, _norm: ext.head_logits_int8(x, q, scales, norm.weight, eps).view(1, 1, -1)
+    raise ValueError(f"head must be None, 'fp16' or 'int8', not {kind!r}")
+
+
 def _fuse_final_norm(model, head):
-    """Decode only: the final RMSNorm runs inside the int4 lm_head kernel."""
+    """Decode only: the final RMSNorm runs inside the lm_head kernel."""
     norm, lm_head = model.model.norm, model.lm_head
     norm_forward, head_forward = norm.forward, lm_head.forward
     decode = lambda x: x.shape == (1, 1, 4096) and x.is_contiguous() and x.dtype == torch.float16

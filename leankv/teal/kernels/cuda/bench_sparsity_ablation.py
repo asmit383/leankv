@@ -174,9 +174,15 @@ def main():
                         help="rowskip* modes run gate/up and down on sparse_int4_rowskip.cu")
     parser.add_argument("--int4-head", action="store_true",
                         help="int4 modes also quantize lm_head, with the final RMSNorm fused into it")
+    parser.add_argument("--attention-splits", type=int, default=1,
+                        help="int4 modes: workgroups per attention head (decode_attention_split.cu when > 1)")
+    parser.add_argument("--head", choices=["fp16", "int8"],
+                        help="int4 modes: lm_head on decode_head_gemv.cu with the final RMSNorm fused in")
     args = parser.parse_args()
-    if args.windows < 0 or args.repeats < 1:
-        parser.error("windows must be nonnegative and repeats must be positive")
+    if args.windows < 0 or args.repeats < 1 or args.attention_splits < 1:
+        parser.error("windows must be nonnegative, repeats and attention splits positive")
+    if args.head and args.int4_head:
+        parser.error("--head and --int4-head both replace lm_head")
     gpu = torch.cuda.get_device_properties(0)
     if not torch.version.hip or "gfx950" not in gpu.gcnArchName:
         raise RuntimeError("The MI350X comparison requires a gfx950 ROCm device")
@@ -189,6 +195,7 @@ def main():
     emit("settings", model=MODEL, gpu=gpu.name, torch=torch.__version__, rocm=torch.version.hip,
          transformers=transformers_version, capacity=CAPACITY, steps=STEPS, prompts=PROMPTS,
          repeats=args.repeats, modes=args.modes, split="validation", corpus_tokens=len(ids), windows=len(starts),
+         attention_splits=args.attention_splits, head=args.head or ("int4" if args.int4_head else "stock"),
          token_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
     ext = load_ext("sparse_int4_ext_wave64_direct", 64)
     rowskip = load_ext("sparse_int4_rowskip") if any(MODES[m][0] == "rowskip" for m in args.modes) else None
@@ -200,7 +207,7 @@ def main():
             data = thresholds(mode, model.config.num_hidden_layers)
             install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True,
                          mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None, head=args.int4_head)
-            install_decode_ops(model, CAPACITY)
+            install_decode_ops(model, CAPACITY, attention_splits=args.attention_splits, head=args.head)
         decode = Decode(model)
         graph = decode.capture(decode.greedy)
         for prompt in prompts:

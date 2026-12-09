@@ -434,7 +434,14 @@ __device__ void attend_head(const Chain& S, const LayerWeights& W, int head, int
     }
 }
 
-__global__ void __launch_bounds__(THREADS) decoder_chain(Chain S) {
+// CHAIN_WAVES_PER_EU (test_decode_layer.py --waves-per-eu): ask the compiler for that many
+// waves per SIMD, trading registers (and possibly spills) for more resident blocks.
+#ifdef CHAIN_WAVES_PER_EU
+#define CHAIN_OCCUPANCY __attribute__((amdgpu_waves_per_eu(CHAIN_WAVES_PER_EU)))
+#else
+#define CHAIN_OCCUPANCY
+#endif
+__global__ void __launch_bounds__(THREADS) CHAIN_OCCUPANCY decoder_chain(Chain S) {
     extern __shared__ float probs[];   // [capacity]
     __shared__ float att_q[DIM];
     __shared__ float att_scratch[THREADS / 64];
