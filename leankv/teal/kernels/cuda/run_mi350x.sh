@@ -28,6 +28,7 @@ step head_gemv       "$TEST" python test_head_gemv.py --model mistralai/Mistral-
 step decode_layer    "$TEST" python test_decode_layer.py
 step decode_layer_w4 "$TEST" python test_decode_layer.py --waves-per-eu 4
 step ops             ' us ' python bench_decode_ops.py
+step twosync         'TB/s|XCD|CUs' bash -c "hipcc -O3 --offload-arch=gfx950 -std=c++17 bench_twosync.hip -o build_twosync && ./build_twosync"
 
 E2E='"latency"|"quality"|diverged|Error'
 bench() { step "$1" "$E2E" python bench_sparsity_ablation.py --windows 16 --repeats 3 --modes int4 "${@:2}"; }
