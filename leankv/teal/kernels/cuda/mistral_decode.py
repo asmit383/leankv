@@ -38,7 +38,7 @@ def _rotate_and_store(Q, K, V, Q_OUT, K_CACHE, V_CACHE, COS, SIN, POS, SLOT,
         tl.store(V_CACHE + dst, tl.load(V + kv_head * WIDTH + d))
 
 
-def _wrap_attention(attn, cos, sin, decode_attention=None):
+def _wrap_attention(attn, cos, sin, decode_attention=None, fused_attention=False):
     original = attn.forward
 
     def forward(self, hidden_states, attention_mask=None, position_ids=None,
@@ -60,6 +60,13 @@ def _wrap_attention(attn, cos, sin, decode_attention=None):
                            output_attentions, use_cache, cache_position, **kwargs)
             return (out[0] + hidden_states,) + tuple(out[1:])
         values = past_key_value.value_cache[self.layer_idx]
+        if fused_attention and decode_attention is not None and attention_mask is not None \
+                and hasattr(self, "_leankv_qkv_attend"):
+            output = self._leankv_qkv_attend(hidden_states, cos, sin, position_ids, cache_position, keys, values,
+                                             norm=fused_norm)
+            if fused_norm is not None:
+                return self.o_proj._leankv_residual(output.reshape(1, 1, -1), hidden_states), None, past_key_value
+            return self.o_proj(output.reshape(1, 1, -1)), None, past_key_value
         if fused_norm is not None:
             query = self._leankv_qkv(hidden_states, cos, sin, position_ids, cache_position, keys, values,
                                      norm=fused_norm)
@@ -156,10 +163,11 @@ def _wrap_norm(norm, kernel):
 
 
 @torch.no_grad()
-def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, head=None):
+def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, head=None, fused_attention=False):
     """attention_splits > 1: decode_attention_split.cu with that many workgroups per head.
     head: None keeps the stock lm_head (or the int4 head from install_int4); "fp16" or "int8"
-    runs decode_head_gemv.cu with the final RMSNorm fused in."""
+    runs decode_head_gemv.cu with the final RMSNorm fused in. fused_attention: single-token
+    attention runs inside the QKV launch (qkv_attend) where the int4 QKV path is installed."""
     layers = model.model.layers
     first = layers[0].self_attn
     weight = model.model.norm.weight
@@ -183,7 +191,7 @@ def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, hea
             split = load_ext("decode_attention_split").decode_attention_split
             attend = lambda query, keys, values, position: split(query, keys, values, position, attention_splits)
     for layer in layers:
-        _wrap_attention(layer.self_attn, cos, sin, attend)
+        _wrap_attention(layer.self_attn, cos, sin, attend, fused_attention and attention_splits == 1)
     norm_head = _gemv_head(model, head) if head is not None else None
     # The fp32 reduction order in this kernel matches the ROCm 2.9.1 torch build.
     arch = torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0] if torch.version.hip else ""

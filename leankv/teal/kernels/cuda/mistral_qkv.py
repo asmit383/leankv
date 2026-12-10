@@ -21,6 +21,16 @@ def install_qkv(attn, quantize, ext, threshold, fuse_rotary=False):
             return ext.qkv_rope(x, weights, scales, threshold, cos, sin, positions, slots, keys, values, **extra)
         attn._leankv_qkv = rotate
         attn._leankv_qkv_norm = getattr(ext, "fused_rms_norm", False)
+        if hasattr(ext, "qkv_attend"):
+            tickets = torch.zeros(80 * 32, dtype=torch.int32, device=weights.device)   # the kernel resets them
+            partials = torch.empty(32 * 4 * 132, dtype=torch.float32, device=weights.device)
+
+            def rotate_attend(x, cos, sin, positions, slots, keys, values, norm=None):
+                # qkv_rope and single-token attention in one launch; returns the attention output
+                extra = {"norm": norm.weight, "eps": norm.variance_epsilon} if norm is not None else {}
+                return ext.qkv_attend(x, weights, scales, threshold, cos, sin, positions, slots, keys, values,
+                                      tickets, partials, **extra)
+            attn._leankv_qkv_attend = rotate_attend
 
     q_original, k_original, v_original = q.forward, k.forward, v.forward
     sizes = (q.out_features, k.out_features, v.out_features)

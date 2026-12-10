@@ -49,7 +49,10 @@ constexpr long long B_BYTES = (long long)XCDS * MLP_RANKS * P_MLP * PAGE;       
 constexpr long long LAYER_BYTES = A_BYTES + B_BYTES, BYTES = LAYERS * LAYER_BYTES;  // 3.49 GB
 constexpr int STREAM = 2, GLOBAL = 1 | 16;           // nt; sc0 sc1: past every L2
 constexpr unsigned VOLATILE = 1u << 31;
-constexpr long long DEADLINE = 200000000;             // 2 s of the 100 MHz clock: give up instead of hanging
+constexpr long long DEADLINE = 200000000;
+#ifndef FLAGS_ATOMIC
+#define FLAGS_ATOMIC 0
+#endif             // 2 s of the 100 MHz clock: give up instead of hanging
 
 // sync buffer layout (32-bit words); flags sit on their own 128-byte lines
 constexpr int F_QKV = 0, F_ATT = 1, F_H2 = 2, F_PART = 3, F_H = 4, G_O = 5, G_S = 6, NFLAGS = 7;
@@ -154,36 +157,56 @@ __global__ void __launch_bounds__(576) twosync(const char* weights, unsigned* sy
         unsigned check = 0, alu = lane;
         int acc[8] = {};
         int j = 0;   // pages consumed
-        auto consume = [&](int pairs) {
-            for (int p = 0; p < pairs; ++p, j += 2) {
-                issue();
-                issue();
-                if (issued == j + R) asm volatile("s_waitcnt vmcnt(%0)" ::"n"(R - 2) : "memory");
-                else asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-                u32x4 w0, w1, a0, a1;
-                const int at = ((j * 64 + lane) * 4) % HID;
-                asm volatile("ds_read_b128 %0, %4\n\tds_read_b128 %1, %5\n\tds_read_b128 %2, %6\n\tds_read_b128 %3, %7\n\t"
-                             "s_waitcnt lgkmcnt(0)"
-                             : "=&v"(w0), "=&v"(w1), "=&v"(a0), "=&v"(a1)
-                             : "v"(lds(&ring[wave][j % R][lane])), "v"(lds(&ring[wave][(j + 1) % R][lane])),
-                               "v"(lds(&sh.act[at])), "v"(lds(&sh.act[(at + 2048) % HID]))
-                             : "memory");
-                check ^= w0[0] ^ w0[1] ^ w0[2] ^ w0[3] ^ w1[0] ^ w1[1] ^ w1[2] ^ w1[3];
-                if (MATH) {   // the W4A8 inner loop: two v_dot4 per weight word
-                    const u32x4 ws[2] = {w0, w1}, as[2] = {a0, a1};
+        // consume: pairs of pages, software-pipelined: the shared-memory reads of pair p are
+        // issued before the arithmetic of pair p - 1, so their latency overlaps it.
+        u32x4 cur[4], nxt[4];   // w0, w1, a0, a1
+        auto read_pair = [&](int at_page, u32x4 (&r)[4]) {   // issues the reads, no wait
+            const int at = ((at_page * 64 + lane) * 4) % HID;
+            asm volatile("ds_read_b128 %0, %4\n\tds_read_b128 %1, %5\n\tds_read_b128 %2, %6\n\tds_read_b128 %3, %7"
+                         : "=&v"(r[0]), "=&v"(r[1]), "=&v"(r[2]), "=&v"(r[3])
+                         : "v"(lds(&ring[wave][at_page % R][lane])), "v"(lds(&ring[wave][(at_page + 1) % R][lane])),
+                           "v"(lds(&sh.act[at])), "v"(lds(&sh.act[(at + 2048) % HID])) : "memory");
+        };
+        auto land = [&](u32x4 (&r)[4]) {   // the reads of r have arrived
+            asm volatile("s_waitcnt lgkmcnt(0)" : "+v"(r[0]), "+v"(r[1]), "+v"(r[2]), "+v"(r[3]) :: "memory");
+        };
+        auto math = [&](const u32x4 (&r)[4]) {
+            check ^= r[0][0] ^ r[0][1] ^ r[0][2] ^ r[0][3] ^ r[1][0] ^ r[1][1] ^ r[1][2] ^ r[1][3];
+            if (MATH) {   // the W4A8 inner loop: two v_dot4 per weight word
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
                     #pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) {
-                            acc[2 * k] = __builtin_amdgcn_sdot4((int)(ws[h][k] & 0x0F0F0F0Fu), (int)as[h][k], acc[2 * k], false);
-                            acc[2 * k + 1] = __builtin_amdgcn_sdot4((int)((ws[h][k] >> 4) & 0x0F0F0F0Fu), (int)as[h][(k + 1) & 3],
-                                                                    acc[2 * k + 1], false);
-                        }
+                    for (int k = 0; k < 4; ++k) {
+                        acc[2 * k] = __builtin_amdgcn_sdot4((int)(r[h][k] & 0x0F0F0F0Fu), (int)r[2 + h][k], acc[2 * k], false);
+                        acc[2 * k + 1] = __builtin_amdgcn_sdot4((int)((r[h][k] >> 4) & 0x0F0F0F0Fu), (int)r[2 + h][(k + 1) & 3],
+                                                                acc[2 * k + 1], false);
                     }
                 }
-                #pragma unroll
-                for (int q = 0; q < ALU; ++q) alu = alu * 1664525u + (w0[q & 3] >> (q & 7));
             }
+            #pragma unroll
+            for (int q = 0; q < ALU; ++q) alu = alu * 1664525u + (r[0][q & 3] >> (q & 7));
+        };
+        auto wait_pages = [&]() {   // pages j, j + 1 have landed (after issuing two more)
+            issue();
+            issue();
+            if (issued == j + R) asm volatile("s_waitcnt vmcnt(%0)" ::"n"(R - 2) : "memory");
+            else asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        };
+        auto consume = [&](int pairs) {
+            if (pairs == 0) return;
+            wait_pages();
+            read_pair(j, cur);
+            j += 2;
+            for (int p = 1; p < pairs; ++p, j += 2) {
+                wait_pages();
+                read_pair(j, nxt);
+                land(cur);   // waits for both; cur's reads were issued earlier
+                math(cur);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) cur[k] = nxt[k];
+            }
+            land(cur);
+            math(cur);
         };
         auto wait_go = [&](int* flag, int value) {
             while (ds_load(flag) < value) {
@@ -224,24 +247,30 @@ __global__ void __launch_bounds__(576) twosync(const char* weights, unsigned* sy
     if (!SYNC) return;
     const auto sr = rsrc(sync);
     auto flag_word = [](int kind, int cu) { return (int)(FLAGS + ((long long)kind * GRID + cu) * 32); };
+    // FLAGS_ATOMIC: flags through relaxed agent-scope atomics (the 0.35 us ping-pong of
+    // bench_barrier.hip) and a deadline check every 1024 polls; else sc1 / sc0 sc1 buffer
+    // accesses with a deadline check every poll.
     auto set_flag = [&](int kind, unsigned tag, bool global) {   // after this wave's payload stores
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         if (lane == 0) {
-            if (global) __builtin_amdgcn_raw_buffer_store_b32(tag, sr, flag_word(kind, blockIdx.x) * 4, 0, GLOBAL);
+            if (FLAGS_ATOMIC) __hip_atomic_store(sync + flag_word(kind, blockIdx.x), tag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            else if (global) __builtin_amdgcn_raw_buffer_store_b32(tag, sr, flag_word(kind, blockIdx.x) * 4, 0, GLOBAL);
             else __builtin_amdgcn_raw_buffer_store_b32(tag, sr, flag_word(kind, blockIdx.x) * 4, 0, LOCAL);
         }
     };
     // Waits until flag `kind` of every CU in `cus` (lane l polls cus(l) for l < n) is >= tag.
     auto wait_flags = [&](int kind, unsigned tag, int n, auto cu_of, bool global) {
         bool ok = lane >= n;
-        while (!__all(ok)) {
+        for (int round = 0; !__all(ok); ++round) {
             if (!ok) {
-                const int word = flag_word(kind, cu_of(lane)) * 4;
-                const unsigned v = global ? __builtin_amdgcn_raw_buffer_load_b32(sr, word, 0, GLOBAL | VOLATILE)
-                                          : __builtin_amdgcn_raw_buffer_load_b32(sr, word, 0, LOCAL | VOLATILE);
+                const int word = flag_word(kind, cu_of(lane));
+                unsigned v;
+                if (FLAGS_ATOMIC) v = __hip_atomic_load(sync + word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                else v = global ? __builtin_amdgcn_raw_buffer_load_b32(sr, word * 4, 0, GLOBAL | VOLATILE)
+                                : __builtin_amdgcn_raw_buffer_load_b32(sr, word * 4, 0, LOCAL | VOLATILE);
                 ok = (int)(v - tag) >= 0;
             }
-            if (late(start)) { if (lane == 0) atomicOr(checks + 1, 4u); break; }
+            if ((!FLAGS_ATOMIC || (round & 1023) == 1023) && late(start)) { if (lane == 0) atomicOr(checks + 1, 4u); break; }
             asm volatile("" ::: "memory");
         }
     };
@@ -479,6 +508,11 @@ int main() {
     run("8 waves, ring 12: stream + W4A8 + alu 16", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 16, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 16, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
     run("8 waves, ring 12: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, true);
     run("8 waves, ring 12: the design, alu 16", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 16, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 16, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, true);
+    run("8 waves, ring 14: stream alone", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 14, 0, true, false, false, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 14, 0, true, false, false, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
+    run("8 waves, ring 14: stream + W4A8 loop", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 14, 0, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 14, 0, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
+    run("8 waves, ring 14: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 14, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 14, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, true);
+    run("4 waves, ring 28: 4 waves: stream + W4A8", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 28, 0, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 28, 0, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, false);
+    run("4 waves, ring 28: 4 waves: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 28, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 28, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, true);
     run("4 waves, ring 24: 4 waves: stream + W4A8", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 24, 0, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 24, 0, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, false);
     run("4 waves, ring 24: 4 waves: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 24, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 24, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, true);
     {   // where the hand-offs go: median over CUs and layers 1..30 of each step's duration

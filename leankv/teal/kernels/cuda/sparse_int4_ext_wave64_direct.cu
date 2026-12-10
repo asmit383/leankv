@@ -21,7 +21,24 @@ struct Rotary {
     half* keys;
     half* values;
     int capacity;
+    unsigned* tickets = nullptr;   // qkv_attend: [64] per query head: QKV tiles stored, then chunks finished
+    half* attention = nullptr;     // qkv_attend: [32 * 128] attention output
+    float* partials = nullptr;     // qkv_attend: [32 heads][4 chunks][132] chunk partials
 };
+
+// Data written and read by different workgroups of one launch go through buffer stores and
+// loads with sc0 sc1, which bypass the per-XCD L2 (the eight L2s are not coherent).
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* base) {
+    return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), 0, 0x7fffffff, 0x00020000);
+}
+__device__ __forceinline__ void store_coherent(half* base, int index, half v) {
+    __builtin_amdgcn_raw_buffer_store_b16(__half_as_ushort(v), rsrc(base), index * 2, 0, 1 | 16);
+}
+__device__ __forceinline__ uint4 load_coherent(const half* base, int index) {
+    using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+    const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc(base), index * 2, 0, 1 | 16);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 
 __device__ __forceinline__ half mul_round(half x, half y) {
     // Keep both products at fp16 precision before adding, as in _rotate_and_store.
@@ -34,12 +51,17 @@ __device__ __forceinline__ half mul_round(half x, half y) {
 #endif
 }
 
+template<bool Coherent = false>
 __device__ void store_rope(half* query, int col, half a, half b, const Rotary& rope) {
+    auto put = [](half* base, int index, half v) {
+        if constexpr (Coherent) store_coherent(base, index, v);
+        else base[index] = v;
+    };
     if (col >= 5120) {
         const int v = col - 5120;
         const int index = (v / 128 * rope.capacity + *rope.slot) * 128 + v % 128;
-        rope.values[index] = a;
-        rope.values[index + 1] = b;
+        put(rope.values, index, a);
+        put(rope.values, index + 1, b);
         return;
     }
     const bool key = col >= 4096;
@@ -51,9 +73,203 @@ __device__ void store_rope(half* query, int col, half a, half b, const Rotary& r
     half v = __hadd(mul_round(b, c), mul_round(a, s));
     half* dest = key ? rope.keys + (relative / 128 * rope.capacity + *rope.slot) * 128 :
                        query + (relative / 128) * 128;
-    dest[d] = u; dest[d + 64] = v;
+    put(dest, d, u);
+    put(dest, d + 64, v);
 }
 
+// Single-token attention for qkv_attend: each query head is split over ATTEND_CHUNKS
+// workgroups of 128 threads, chunk c covering positions 64 c .. 64 c + 63. A workgroup loads
+// every cache row of its chunk from earlier launches into registers first, then waits until
+// the head's 48 QKV tiles (16 q, 16 k, 16 v) are stored, reads the query and, if it is in
+// the chunk, the current position's K/V row with coherent loads, and leaves its partial
+// (max score, sum of exponentials, unnormalized 128-wide output). The chunk that finishes
+// last combines the partials with log-sum-exp weights. Positions 0..slot are visible.
+#ifndef ATTEND_PROBE
+#define ATTEND_PROBE 0   // timing probes: 1 = tiles only, 2 = attention without waiting
+#endif
+constexpr int ATTEND_THREADS = 128, ATTEND_CHUNKS = 4, CHUNK = 64, QKV_TILES_PER_HEAD = 48;
+constexpr int PARTIAL = 132;   // floats per partial: 128 outputs, max, sum, padding
+// Counters, each on its own 128-byte line (atomics on one line serialize): q tiles stored per
+// head (16), k and v tiles stored per KV group (32), chunks finished per head (4), heads
+// finished per KV group (4).
+constexpr int LINE = 32, Q_DONE = 0, KV_DONE = 32, CHUNKS_DONE = 40, HEADS_DONE = 72, COUNTERS = 80;
+__device__ __forceinline__ unsigned* counter(const Rotary& rope, int index) { return rope.tickets + index * LINE; }
+__device__ __forceinline__ unsigned poll(const unsigned* p) {   // sc0 sc1 volatile: never this XCD's stale L2
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc(p), 0, 0, 1 | 16 | (1u << 31));
+}
+struct AttendShared {
+    float q[128];
+    float probs[CHUNK];
+    float scratch[ATTEND_THREADS / 64];
+    float parts[ATTEND_THREADS / 16][128];
+    int last;
+};
+__device__ __forceinline__ void store_coherent_f(float* base, int index, float v) {
+    __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(v), rsrc(base), index * 4, 0, 1 | 16);
+}
+__device__ __forceinline__ float load_coherent_f(const float* base, int index) {
+    return __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rsrc(base), index * 4, 0, 1 | 16));
+}
+__device__ void attend_head(const Rotary& rope, const half* query, int head, int chunk, AttendShared& sh) {
+    constexpr int T = ATTEND_THREADS, WAVES = T / 64, GROUPS = T / 16, SCORE_LANES = 4;
+    const int tid = threadIdx.x, kv = head / 4, capacity = rope.capacity;
+    const int current = (int)*rope.slot, n = min(current + 1, capacity);
+    const int lo = chunk * CHUNK, hi = min(lo + CHUNK, n);
+    const half* k_head = rope.keys + (size_t)kv * capacity * 128;
+    const half* v_head = rope.values + (size_t)kv * capacity * 128;
+    // 1. this chunk's rows from earlier launches: four threads per key (32 dimensions each),
+    // 16 lanes per value row (8 dimensions each), 8 row groups
+    const int sub = tid % SCORE_LANES, kpos = tid / SCORE_LANES, lane = tid % 16, group = tid / 16;
+    auto k_at = [&](int t, int c) { return t * 128 + sub * 32 + c * 8; };
+    uint4 k_row[CHUNK / 32][4], v_row[CHUNK / GROUPS];
+    #pragma unroll
+    for (int i = 0; i < CHUNK / 32; ++i) {
+        const int t = lo + kpos + 32 * i;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c)
+            k_row[i][c] = t < hi && t != current ? *reinterpret_cast<const uint4*>(k_head + k_at(t, c)) : make_uint4(0, 0, 0, 0);
+    }
+    #pragma unroll
+    for (int i = 0; i < CHUNK / GROUPS; ++i) {
+        const int t = lo + group + GROUPS * i;
+        v_row[i] = t < hi && t != current ? *reinterpret_cast<const uint4*>(v_head + (size_t)t * 128 + lane * 8)
+                                          : make_uint4(0, 0, 0, 0);
+    }
+    // 2. wait for this head's QKV tiles (sc0 sc1 volatile: a plain load can hit this XCD's L2)
+#if ATTEND_PROBE != 2
+    if (tid == 0)
+        while (poll(counter(rope, Q_DONE + head)) < 16 || poll(counter(rope, KV_DONE + kv)) < 32)
+            __builtin_amdgcn_s_sleep(1);
+#endif
+    __syncthreads();
+    if (tid < 16) {
+        const uint4 raw = load_coherent(query, head * 128 + tid * 8);
+        const half* h = reinterpret_cast<const half*>(&raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sh.q[tid * 8 + j] = __half2float(h[j]);
+    }
+    #pragma unroll
+    for (int i = 0; i < CHUNK / 32; ++i)
+        if (lo + kpos + 32 * i == current) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) k_row[i][c] = load_coherent(k_head, k_at(current, c));
+        }
+    #pragma unroll
+    for (int i = 0; i < CHUNK / GROUPS; ++i)
+        if (lo + group + GROUPS * i == current) v_row[i] = load_coherent(v_head, current * 128 + lane * 8);
+    __syncthreads();
+    // 3. scores and the chunk's softmax statistics
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (int i = 0; i < CHUNK / 32; ++i) {
+        const int t = lo + kpos + 32 * i;
+        float dot = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const half2* h = reinterpret_cast<const half2*>(&k_row[i][c]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h[j]);
+                const int d = sub * 32 + c * 8 + 2 * j;
+                dot += sh.q[d] * f.x + sh.q[d + 1] * f.y;
+            }
+        }
+        #pragma unroll
+        for (int o = 1; o < SCORE_LANES; o *= 2) dot += __shfl_xor(dot, o, 64);
+        dot *= 0.08838834764831845f;   // 1 / sqrt(128)
+        if (t < hi) {
+            if (sub == 0) sh.probs[t - lo] = dot;
+            local_max = fmaxf(local_max, dot);
+        }
+    }
+    auto reduce = [&](float v, bool is_max) {
+        #pragma unroll
+        for (int o = 32; o > 0; o /= 2) {
+            const float other = __shfl_xor(v, o, 64);
+            v = is_max ? fmaxf(v, other) : v + other;
+        }
+        if (tid % 64 == 0) sh.scratch[tid / 64] = v;
+        __syncthreads();
+        float r = sh.scratch[0];
+        #pragma unroll
+        for (int w = 1; w < WAVES; ++w) r = is_max ? fmaxf(r, sh.scratch[w]) : r + sh.scratch[w];
+        __syncthreads();
+        return r;
+    };
+    const float m = reduce(local_max, true);   // -inf for a chunk past the visible positions
+    float local_sum = 0.f;
+    if (tid < hi - lo) {
+        const float e = __expf(sh.probs[tid] - m);
+        sh.probs[tid] = e;
+        local_sum = e;
+    }
+    const float l = reduce(local_sum, false);
+    // 4. the chunk's unnormalized output
+    float acc[8] = {};
+    #pragma unroll
+    for (int i = 0; i < CHUNK / GROUPS; ++i) {
+        const int t = lo + group + GROUPS * i;
+        if (t < hi) {
+            const half2* h = reinterpret_cast<const half2*>(&v_row[i]);
+            const float p = sh.probs[t - lo];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(h[j]);
+                acc[2 * j] += p * f.x;
+                acc[2 * j + 1] += p * f.y;
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sh.parts[group][lane * 8 + j] = acc[j];
+    __syncthreads();
+    float* partial = rope.partials + (head * ATTEND_CHUNKS + chunk) * PARTIAL;
+    {
+        float sum = 0.f;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) sum += sh.parts[g][tid];
+        store_coherent_f(partial, tid, sum);
+        if (tid == 0) {
+            store_coherent_f(partial, 128, m);
+            store_coherent_f(partial, 129, l);
+        }
+    }
+    // 5. the last chunk of the head combines the four partials
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (tid == 0)
+        sh.last = __hip_atomic_fetch_add(counter(rope, CHUNKS_DONE + head), 1u, __ATOMIC_RELAXED,
+                                         __HIP_MEMORY_SCOPE_AGENT) == ATTEND_CHUNKS - 1;
+    __syncthreads();
+    if (!sh.last) return;
+    const float* parts = rope.partials + head * ATTEND_CHUNKS * PARTIAL;
+    float ms[ATTEND_CHUNKS], ls[ATTEND_CHUNKS], vs[ATTEND_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < ATTEND_CHUNKS; ++c) {
+        ms[c] = load_coherent_f(parts, c * PARTIAL + 128);
+        ls[c] = load_coherent_f(parts, c * PARTIAL + 129);
+        vs[c] = load_coherent_f(parts, c * PARTIAL + tid);
+    }
+    float big = ms[0];
+    #pragma unroll
+    for (int c = 1; c < ATTEND_CHUNKS; ++c) big = fmaxf(big, ms[c]);
+    float num = 0.f, den = 0.f;
+    #pragma unroll
+    for (int c = 0; c < ATTEND_CHUNKS; ++c) {
+        const float w = ms[c] == -INFINITY ? 0.f : __expf(ms[c] - big);
+        num += w * vs[c];
+        den += w * ls[c];
+    }
+    rope.attention[head * 128 + tid] = __float2half(num / den);
+    if (tid == 0) {   // every chunk of the head has passed its wait: reset for the next launch
+        __hip_atomic_store(counter(rope, Q_DONE + head), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(counter(rope, CHUNKS_DONE + head), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (__hip_atomic_fetch_add(counter(rope, HEADS_DONE + kv), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 3) {
+            __hip_atomic_store(counter(rope, KV_DONE + kv), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(counter(rope, HEADS_DONE + kv), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
 
 // RMSNorm of the NORM_K inputs into shared memory, done once by every workgroup that
 // needs it, so no separate RMSNorm launch: sum of squares, 1 / sqrt(mean + eps)
@@ -250,13 +466,27 @@ __global__ void project(half* y, const half* x, const uint8_t* weights,
 // exactly one thread with rms_normalize's roundings, after one barrier for the sum of
 // squares. (Quantizing x * norm_weight and scaling outputs by 1 / rms afterwards skips
 // that barrier but measured slower, and TEAL thresholds apply to normalized values.)
+// Attend (QKV only): the grid has 128 more workgroups after the 768 tiles, four per query
+// head, running attend_head. After a tile workgroup stores its tile it counts itself done, per
+// head for a q tile, per KV group for a k or v tile. Tile
+// workgroups never wait, and the attention workgroups have the highest indices, so the
+// launch cannot deadlock however many workgroups fit at once.
 template<int Outputs, bool AddResidual = false, bool Gate = false, bool Rotate = false, bool Norm = false,
-         int Splits = 64, int Waves = 2>
+         int Splits = 64, int Waves = 2, bool Attend = false>
 __global__ void __launch_bounds__(Waves * 64) project_waves(half* y, const half* x, const uint8_t* weights,
         const half* scales, float threshold, int n, const half* residual,
         Rotary rope = {}, const half* norm_weight = nullptr, float eps = 0.f) {
     constexpr int columns = 4, rows = Waves * 64 / columns, per = Splits / rows;
     static_assert(Splits % rows == 0, "whole splits per thread");
+    if constexpr (Attend) {
+        static_assert(Rotate && Outputs == 2 && Waves * 64 == ATTEND_THREADS, "QKV tiles of 8 outputs, 128 threads");
+        if (blockIdx.x >= 768) {
+            __shared__ AttendShared sh;
+            const int item = blockIdx.x - 768;
+            attend_head(rope, y, item / ATTEND_CHUNKS, item % ATTEND_CHUNKS, sh);
+            return;
+        }
+    }
     static_assert(!Norm || Splits * BLOCK_K == NORM_K, "the fused RMSNorm is 4096 wide");
     constexpr int chunks = BLOCK_K * Outputs / 32, V = BLOCK_K / columns;
     __shared__ float combine[Waves][columns * Outputs];
@@ -351,26 +581,36 @@ __global__ void __launch_bounds__(Waves * 64) project_waves(half* y, const half*
     }
     __syncthreads();
     if (threadIdx.x >= columns) return;
-    half activated;
-    #pragma unroll
-    for (int j = 0; j < Outputs; ++j) {
-        float total = 0.f;
+    if (threadIdx.x < columns) {
+        half activated;
         #pragma unroll
-        for (int w2 = 0; w2 < Waves; ++w2) total += combine[w2][lane * Outputs + j];
-        half result = __float2half(total);
-        if constexpr (AddResidual) result = __hadd(result, residual[col + j]);
-        if constexpr (Rotate) {
-            if (j == 0) activated = result;
-            else store_rope(y, col, activated, result, rope);
-        } else if constexpr (Gate) {
-            if (j % 2 == 0) {
-                const float a = __half2float(result);
-                activated = __float2half(a / (1.f + expf(-a)));
+        for (int j = 0; j < Outputs; ++j) {
+            float total = 0.f;
+            #pragma unroll
+            for (int w2 = 0; w2 < Waves; ++w2) total += combine[w2][lane * Outputs + j];
+            half result = __float2half(total);
+            if constexpr (AddResidual) result = __hadd(result, residual[col + j]);
+            if constexpr (Rotate) {
+                if (j == 0) activated = result;
+                else store_rope<Attend>(y, col, activated, result, rope);
+            } else if constexpr (Gate) {
+                if (j % 2 == 0) {
+                    const float a = __half2float(result);
+                    activated = __float2half(a / (1.f + expf(-a)));
+                } else {
+                    y[(col + j) / 2] = __hmul(activated, result);
+                }
             } else {
-                y[(col + j) / 2] = __hmul(activated, result);
+                y[col + j] = result;
             }
-        } else {
-            y[col + j] = result;
+        }
+    }
+    if constexpr (Attend) {
+        if (threadIdx.x == 0) {   // lanes 0..3 stored the tile: wave 0's stores acknowledged, then count
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            const int tile = blockIdx.x;   // 0..511 q (16 per head), 512..639 k and 640..767 v (16 per KV group)
+            const int index = tile < 512 ? Q_DONE + tile / 16 : KV_DONE + ((tile - 512) % 128) / 16;
+            __hip_atomic_fetch_add(counter(rope, index), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -527,6 +767,52 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double
     return y;
 }
 
+// qkv_rope plus single-token attention in the same launch; returns the attention output
+// [1, 1, 4096]. tickets: int32 [80 * 32], zeros before the first call, kept across calls;
+// partials: float32 [32 * 4 * 132] scratch.
+torch::Tensor qkv_attend(torch::Tensor x, torch::Tensor w, torch::Tensor scales, double threshold,
+                         torch::Tensor cos, torch::Tensor sin, torch::Tensor position, torch::Tensor slot,
+                         torch::Tensor keys, torch::Tensor values, torch::Tensor tickets, torch::Tensor partials,
+                         std::optional<torch::Tensor> norm = std::nullopt, double eps = 1e-5) {
+    TORCH_CHECK(BLOCK_K == 64 && x.is_cuda() && x.is_contiguous() && x.numel()==4096 &&
+        w.sizes()==at::IntArrayRef({768,4,64,4,16,1}) && w.scalar_type()==torch::kInt8 &&
+        scales.sizes()==at::IntArrayRef({32,6144}) && keys.dim()==4 && keys.size(0)==1 &&
+        keys.size(1)==8 && keys.size(3)==128 && keys.sizes()==values.sizes() && keys.size(2) <= 8192 &&
+        cos.dim()==3 && cos.size(0)==1 && cos.size(2)==128 && cos.sizes()==sin.sizes() &&
+        cos.size(1) >= keys.size(2) && position.numel() == 1 && slot.numel() == 1 &&
+        keys.size(2) <= ATTEND_CHUNKS * CHUNK && tickets.scalar_type() == torch::kInt32 && tickets.numel() == COUNTERS * LINE &&
+        partials.scalar_type() == torch::kFloat && partials.numel() >= 32 * ATTEND_CHUNKS * PARTIAL,
+        "invalid QKV attention decode layout (cache capacity at most 256)");
+    for(const auto& tensor : {w,scales,cos,sin,position,slot,keys,values,tickets,partials})
+        TORCH_CHECK(tensor.device()==x.device() && tensor.is_contiguous(),"invalid QKV device or strides");
+    c10::cuda::CUDAGuard guard(x.device());
+    auto query = torch::empty_like(x);
+    auto out = torch::empty_like(x);
+    if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) x = x.clone();
+    const half* nw = norm_weight(norm, x);
+    Rotary rope{reinterpret_cast<const half*>(cos.data_ptr<at::Half>()),
+                reinterpret_cast<const half*>(sin.data_ptr<at::Half>()),
+                position.data_ptr<int64_t>(),slot.data_ptr<int64_t>(),
+                reinterpret_cast<half*>(keys.data_ptr<at::Half>()),
+                reinterpret_cast<half*>(values.data_ptr<at::Half>()),static_cast<int>(keys.size(2)),
+                reinterpret_cast<unsigned*>(tickets.data_ptr<int>()),
+                reinterpret_cast<half*>(out.data_ptr<at::Half>()), partials.data_ptr<float>()};
+    auto dst = reinterpret_cast<half*>(query.data_ptr<at::Half>());
+    auto src = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+    auto wp = static_cast<const uint8_t*>(w.const_data_ptr());
+    auto sp = reinterpret_cast<const half*>(scales.data_ptr<at::Half>());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (nw) {
+        project_waves<2, false, false, true, true, 64, 2, true><<<768 + (ATTEND_PROBE == 1 ? 0 : 32 * ATTEND_CHUNKS), 128, 0, stream>>>(
+            dst, src, wp, sp, threshold, 6144, nullptr, rope, nw, (float)eps);
+    } else {
+        project_waves<2, false, false, true, false, 64, 2, true><<<768 + (ATTEND_PROBE == 1 ? 0 : 32 * ATTEND_CHUNKS), 128, 0, stream>>>(
+            dst, src, wp, sp, threshold, 6144, nullptr, rope);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -536,6 +822,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qkv_rope", &qkv, pybind11::arg("x"), pybind11::arg("weights"), pybind11::arg("scales"),
           pybind11::arg("threshold"), pybind11::arg("cos"), pybind11::arg("sin"), pybind11::arg("position"),
           pybind11::arg("slot"), pybind11::arg("keys"), pybind11::arg("values"),
+          pybind11::arg("norm") = std::nullopt, pybind11::arg("eps") = 1e-5);
+    m.def("qkv_attend", &qkv_attend, pybind11::arg("x"), pybind11::arg("weights"), pybind11::arg("scales"),
+          pybind11::arg("threshold"), pybind11::arg("cos"), pybind11::arg("sin"), pybind11::arg("position"),
+          pybind11::arg("slot"), pybind11::arg("keys"), pybind11::arg("values"), pybind11::arg("tickets"), pybind11::arg("partials"),
           pybind11::arg("norm") = std::nullopt, pybind11::arg("eps") = 1e-5);
     m.def("pack_weights", &pack_weights, "Tile packed int4 weights once before decode");
     m.def("sparse_int4_gemv", &gemv, pybind11::arg("x"), pybind11::arg("weights"),
