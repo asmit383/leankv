@@ -62,6 +62,9 @@ constexpr long long XPART = XH + XCDS * HID;                       // FFN partia
 constexpr long long SYNC_WORDS = XPART + (long long)XCDS * RANKS * HID;
 
 using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+__constant__ int g_rot;   // XCD of workgroup 0
+__device__ unsigned long long* g_stamps;   // [GRID][LAYERS][16] sync-wave timestamps when set
+#define STAMP(k) do { if (g_stamps && lane == 0) g_stamps[((long long)blockIdx.x * LAYERS + layer) * 16 + (k)] = __builtin_amdgcn_s_memrealtime(); } while (0)
 using f32x4 = __attribute__((ext_vector_type(4))) float;
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* base) {
@@ -106,14 +109,16 @@ struct alignas(16) Shared {
 // LOCAL: cache bits for loads and stores shared inside an XCD (sc1: device scope, served by the
 // XCD's L2); the host picks 16 when every workgroup b sits on XCD b % 8, else 17.
 template <int W, int R, int ALU, bool WEIGHTS, bool SYNC, bool MATH, int LOCAL>
-__global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, unsigned* sync, float* out,
+__global__ void __launch_bounds__(576) twosync(const char* weights, unsigned* sync, float* out,
                                                         unsigned* checks, unsigned epoch) {
+#if defined(__HIP_DEVICE_COMPILE__)   // the body uses device-only builtins; the host only needs the stub
     static_assert(R >= 4 && R % 2 == 0 && R <= 62, "whole page pairs; vmcnt holds 63");
     static_assert(P_QKV % (2 * W) == 0 && P_O % (2 * W) == 0 && P_MLP % (2 * W) == 0, "pairs per wave");
     __shared__ uint4 ring[W][R][64];
     __shared__ Shared sh;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
-    const int x = blockIdx.x % XCDS, r = blockIdx.x / XCDS;
+    // workgroups are dealt to XCDs round robin, starting at XCD `rot` (measured on the host)
+    const int x = (blockIdx.x + g_rot) % XCDS, r = blockIdx.x / XCDS;
     const bool ffn = r < MLP_RANKS;
     const long long start = __builtin_amdgcn_s_memrealtime();
     for (int i = threadIdx.x; i < HID; i += blockDim.x) sh.act[i] = 0.f;
@@ -240,8 +245,8 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
             asm volatile("" ::: "memory");
         }
     };
-    auto in_xcd = [&](int rank) { return rank * XCDS + x; };            // CU of rank `rank` in this XCD
-    auto same_rank = [&](int xcd) { return r * XCDS + xcd; };           // CU of this rank in XCD `xcd`
+    auto in_xcd = [&](int rank) { return rank * XCDS + (x - g_rot + XCDS) % XCDS; };   // CU of rank `rank` in this XCD
+    auto same_rank = [&](int xcd) { return r * XCDS + (xcd - g_rot + XCDS) % XCDS; };  // CU of this rank in XCD `xcd`
     auto load4 = [&](long long word, bool global) {
         return global ? __builtin_amdgcn_raw_buffer_load_b128(sr, (int)(word * 4), 0, GLOBAL | VOLATILE)
                       : __builtin_amdgcn_raw_buffer_load_b128(sr, (int)(word * 4), 0, LOCAL | VOLATILE);
@@ -276,14 +281,19 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
         const unsigned tag = epoch * 64 + layer + 1;
         const float dep = sh.act[(layer * 97) % HID] < -1e30f ? 1.f : 0.f;   // keeps the chain on h
         if (lane == 0) lds_set(&sh.go_a, layer + 1);
+        STAMP(0);
         // ---- A: QKV -> attention -> o_proj, two hops inside the XCD
         wait_done(&sh.done_qkv, W * (layer + 1));
+        STAMP(1);
         set_flag(F_QKV, tag, false);
         wait_flags(F_QKV, tag, RANKS, in_xcd, false);
+        STAMP(2);
         set_flag(F_ATT, tag, false);
         wait_flags(F_ATT, tag, RANKS, in_xcd, false);
+        STAMP(3);
         if (lane == 0) lds_set(&sh.go_o, layer + 1);
         wait_done(&sh.done_o, W * (layer + 1));
+        STAMP(4);
         // ---- G1: o_proj partial of this XCD for the rank's 128 outputs, then h2
         if (lane < SLICE / 4) {
             const u32x4 v = {__float_as_uint(o_value(x, o0, layer) + dep), __float_as_uint(o_value(x, o0 + 1, layer)),
@@ -292,6 +302,7 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
         }
         set_flag(G_O, tag, true);
         wait_flags(G_O, tag, XCDS, same_rank, true);
+        STAMP(5);
         if (lane < SLICE / 4) {
             u32x4 v[XCDS];
             #pragma unroll
@@ -304,11 +315,14 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
             store4(__builtin_bit_cast(u32x4, h2), XH2 + (long long)x * HID + o0, false);
         }
         set_flag(F_H2, tag, false);
+        STAMP(6);
         gather(XH2, F_H2, tag);
+        STAMP(7);
         // ---- B: the FFN ranks' gate/up and down
         if (ffn) {
             lds_set(&sh.go_b, layer + 1);
             wait_done(&sh.done_b, W * (layer + 1));
+            STAMP(8);
             #pragma unroll
             for (int k = 0; k < HID / 4 / 64; ++k)
                 store4(*reinterpret_cast<u32x4*>(&sh.part[(k * 64 + lane) * 4]),
@@ -317,6 +331,7 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
         }
         // ---- G2: the XCD's 28 partials of the rank's outputs, then the eight XCD sums and h2
         wait_flags(F_PART, tag, MLP_RANKS, in_xcd, false);
+        STAMP(9);
         if (lane < SLICE / 4) {
             constexpr int BATCH = 7;   // partials in flight per lane, summed in rank order
             f32x4 s = {0.f, 0.f, 0.f, 0.f};
@@ -330,7 +345,9 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
             store4(__builtin_bit_cast(u32x4, s), XS + (long long)x * HID + o0, true);
         }
         set_flag(G_S, tag, true);
+        STAMP(10);
         wait_flags(G_S, tag, XCDS, same_rank, true);
+        STAMP(11);
         if (lane < SLICE / 4) {
             u32x4 v[XCDS];
             #pragma unroll
@@ -343,10 +360,13 @@ __global__ void __launch_bounds__((W + 1) * 64) twosync(const char* weights, uns
             store4(__builtin_bit_cast(u32x4, h), XH + (long long)x * HID + o0, false);
         }
         set_flag(F_H, tag, false);
+        STAMP(12);
         gather(XH, F_H, tag);
+        STAMP(13);
     }
     if (blockIdx.x == 0)
         for (int i = lane; i < HID; i += 64) out[i] = sh.act[i];
+#endif
 }
 
 __global__ void fill(unsigned* p, size_t n) {
@@ -378,13 +398,16 @@ int main() {
     int* d_xcc;
     CHECK(hipMalloc(&d_xcc, GRID * 4));
     bool dealt = true;
+    int rot = 0;
     for (int t = 0; t < 5; ++t) {
         where<<<GRID, 9 * 64>>>(d_xcc);
         int h_xcc[GRID];
         CHECK(hipMemcpy(h_xcc, d_xcc, GRID * 4, hipMemcpyDeviceToHost));
-        for (int b = 0; b < GRID; ++b) dealt &= h_xcc[b] == b % XCDS;
+        for (int b = 0; b < GRID; ++b) dealt &= h_xcc[b] == (b + h_xcc[0]) % XCDS;
+        rot = h_xcc[0];
     }
-    std::printf("workgroup b on XCD b %% 8: %s; hand-offs inside an XCD use %s\n", dealt ? "yes" : "NO",
+    CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_rot), &rot, sizeof rot));
+    std::printf("workgroup b on XCD (b + %d) %% 8: %s; hand-offs inside an XCD use %s\n", rot, dealt ? "yes" : "NO",
                 dealt ? "sc1 (L2)" : "sc0 sc1 (memory)");
 
     char* weights;
@@ -414,14 +437,16 @@ int main() {
     CHECK(hipEventCreate(&a));
     CHECK(hipEventCreate(&b));
     unsigned epoch = 0;
-    auto run = [&](const char* name, auto kernel, int waves, bool weights_on, bool sync_on) {
+    auto run = [&](const char* name, auto launch, int waves, bool weights_on, bool sync_on) {
         std::vector<float> ms;
         bool ok = true;
         unsigned errors = 0;
         for (int rep = 0; rep < 6; ++rep) {
             CHECK(hipMemset(checks, 0, (2 + GRID * 16) * 4));
             CHECK(hipEventRecord(a));
-            kernel<<<GRID, (waves + 1) * 64>>>(weights, sync, out, checks, ++epoch);
+            ++epoch;
+            launch(dim3(GRID), dim3((waves + 1) * 64), weights, sync, out, checks, epoch);
+            CHECK(hipGetLastError());
             CHECK(hipEventRecord(b));
             CHECK(hipEventSynchronize(b));
             float t;
@@ -448,18 +473,46 @@ int main() {
                     errors & 1 ? " [workgroup not on XCD b%8]" : "", errors & 2 ? " [compute timed out]" : "",
                     errors & 4 ? " [flag timed out]" : "", errors & 8 ? " [done timed out]" : "");
     };
-#define RUN(W, R, ALU, WT, SY, MA)                                                            \
-    if (dealt) run(#W " waves, ring " #R ", alu " #ALU ", weights " #WT ", sync " #SY ", math " #MA, \
-                   twosync<W, R, ALU, WT, SY, MA, 16>, W, WT, SY);                            \
-    else run(#W " waves, ring " #R ", alu " #ALU ", weights " #WT ", sync " #SY ", math " #MA,      \
-             twosync<W, R, ALU, WT, SY, MA, 17>, W, WT, SY);
-    RUN(8, 12, 0, false, true, false)   // hand-offs alone: 2 local hops, G1, G2 per layer
-    RUN(8, 12, 0, true, false, false)   // the stream alone
-    RUN(8, 12, 0, true, false, true)    // the stream with the W4A8 inner loop
-    RUN(8, 12, 16, true, false, true)
-    RUN(8, 12, 0, true, true, true)     // the design
-    RUN(8, 12, 16, true, true, true)
-    RUN(4, 24, 0, true, false, true)
-    RUN(4, 24, 0, true, true, true)
+    run("8 waves, ring 12: hand-offs alone", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 0, false, true, false, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 0, false, true, false, 17><<<g, b>>>(w, sy, o, c, e); }, 8, false, true);
+    run("8 waves, ring 12: stream alone", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 0, true, false, false, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 0, true, false, false, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
+    run("8 waves, ring 12: stream + W4A8 loop", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 0, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 0, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
+    run("8 waves, ring 12: stream + W4A8 + alu 16", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 16, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 16, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, false);
+    run("8 waves, ring 12: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, true);
+    run("8 waves, ring 12: the design, alu 16", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<8, 12, 16, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<8, 12, 16, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 8, true, true);
+    run("4 waves, ring 24: 4 waves: stream + W4A8", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 24, 0, true, false, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 24, 0, true, false, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, false);
+    run("4 waves, ring 24: 4 waves: the design", [&](dim3 g, dim3 b, const char* w, unsigned* sy, float* o, unsigned* c, unsigned e) { if (dealt) twosync<4, 24, 0, true, true, true, 16><<<g, b>>>(w, sy, o, c, e); else twosync<4, 24, 0, true, true, true, 17><<<g, b>>>(w, sy, o, c, e); }, 4, true, true);
+    {   // where the hand-offs go: median over CUs and layers 1..30 of each step's duration
+        unsigned long long* d;
+        const size_t n = (size_t)GRID * LAYERS * 16;
+        CHECK(hipMalloc(&d, n * 8));
+        CHECK(hipMemset(d, 0, n * 8));
+        CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_stamps), &d, sizeof d));
+        for (int which = 0; which < 2; ++which) {
+            ++epoch;
+            if (which == 0) twosync<8, 12, 0, false, true, false, 16><<<GRID, 576>>>(weights, sync, out, checks, epoch);
+            else twosync<8, 12, 0, true, true, true, 16><<<GRID, 576>>>(weights, sync, out, checks, epoch);
+            CHECK(hipDeviceSynchronize());
+            std::vector<unsigned long long> h(n);
+            CHECK(hipMemcpy(h.data(), d, n * 8, hipMemcpyDeviceToHost));
+            const char* names[14] = {"go A","QKV done","QKV hop","attention hop","o_proj done","G1 cross wait","h2 stored","h2 gathered","FFN done","partials wait","XCD sum stored","G2 cross wait","h stored","h gathered"};
+            std::printf("%s, median us per layer by step:\n", which ? "the design" : "hand-offs alone");
+            double sum = 0;
+            for (int k = 1; k < 14; ++k) {
+                std::vector<double> v;
+                for (int cu = 0; cu < GRID; ++cu)
+                    for (int l = 1; l < LAYERS - 1; ++l) {
+                        const unsigned long long* t = &h[((size_t)cu * LAYERS + l) * 16];
+                        if (t[k] && t[k - 1]) v.push_back((double)(t[k] - t[k - 1]) * 0.01);
+                    }
+                if (v.empty()) continue;
+                std::sort(v.begin(), v.end());
+                sum += v[v.size() / 2];
+                std::printf("  %-16s %6.2f   (p90 %6.2f)\n", names[k], v[v.size() / 2], v[v.size() * 9 / 10]);
+            }
+            std::printf("  sum of medians   %6.2f\n", sum);
+        }
+        unsigned long long* zero = nullptr;
+        CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_stamps), &zero, sizeof zero));
+    }
     return 0;
 }
