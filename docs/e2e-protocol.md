@@ -2,6 +2,8 @@
 
 Scope: batch-1 Mistral-7B W4A8 decode on the MI350X VF (gfx950, ROCm 7.2).
 Production reference: **565 tok/s, 1.77 ms/token, 16-window ppl 10.617**.
+Target: **1400 tok/s end-to-end** (714 µs/token) at ppl ≤ 10.617, with no
+speculative decoding and no sparsity.
 
 ## Why the clock is part of the result
 
@@ -69,6 +71,7 @@ installed at one split. `HEAD=int4` maps to `--int4-head`.
 
 ## Results
 
-Fill `results/e2e_mi350x.md` (or `.csv`) from `logs_e2e/summary.jsonl`. Leave a
-row blank until its correctness gate has passed. The production reference above
-is the number to reproduce, not a row to copy into a new run.
+Fill `docs/e2e-results-template.md` (or the local `results/e2e_mi350x.csv`) from
+`logs_e2e/summary.jsonl`. Leave a row blank until its correctness gate has
+passed. The production reference above is the number to reproduce, not a row to
+copy into a new run.

@@ -9,7 +9,7 @@
 #   HEAD=int8 ./run_e2e.sh             # int8 GEMV lm_head
 #   MONOKERNEL=1 ./run_e2e.sh          # attention inside the QKV launch
 #
-# Protocol: docs/e2e-protocol.md.  Results template: results/e2e_mi350x.md.
+# Protocol: docs/e2e-protocol.md.  Results template: docs/e2e-results-template.md.
 #
 # Env:
 #   ATTN_SPLITS   workgroups per attention head (default 1)

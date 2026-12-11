@@ -101,6 +101,15 @@ __device__ __forceinline__ int dot4(int a, int b, int c) {
 #endif
 }
 
+// Sixteen int8 MACs: one 16-byte weight word against one 16-byte activation word.
+__device__ __forceinline__ int dot4x4(uint4 w, uint4 a) {
+    int d = dot4(static_cast<int>(w.x), static_cast<int>(a.x), 0);
+    d = dot4(static_cast<int>(w.y), static_cast<int>(a.y), d);
+    d = dot4(static_cast<int>(w.z), static_cast<int>(a.z), d);
+    d = dot4(static_cast<int>(w.w), static_cast<int>(a.w), d);
+    return d;
+}
+
 // Final RMSNorm of one token, with the projection kernels' roundings. The fp16 path leaves the
 // normalized token in shared memory for the row loop; the int8 path quantizes it to int8 with one
 // symmetric scale per AGROUP inputs and packs four values per 32-bit word.
@@ -255,7 +264,7 @@ template <bool Argmax>
 __global__ void __launch_bounds__(THREADS)
 head_int8(half* __restrict__ logits, const half* __restrict__ x, const int8_t* __restrict__ weight,
           const half* __restrict__ scales, const half* __restrict__ norm_weight, float eps, int n,
-          int groups, int group_size, int64_t* __restrict__ token, int64_t* __restrict__ pos) {
+          int groups, int group_shift, int64_t* __restrict__ token, int64_t* __restrict__ pos) {
     __shared__ __align__(16) int8_t xq[K];
     __shared__ float ascale[K / AGROUP];
     __shared__ float wave_sums[WAVES];
@@ -284,21 +293,14 @@ head_int8(half* __restrict__ logits, const half* __restrict__ x, const int8_t* _
         float acca = 0.f, accb = 0.f;
 #pragma unroll
         for (int c = 0; c < QLOADS; ++c) {
-            const int col = c * WAVE * 16 + lane * 16;   // sixteen columns, inside one weight group
-            const int g = col / group_size;
-            const float act = ascale[col / AGROUP];
-            const uint4 xw = *reinterpret_cast<const uint4*>(xq + col);
-            const uint32_t xs[4] = {xw.x, xw.y, xw.z, xw.w};
-            const uint32_t as[4] = {wa[c].x, wa[c].y, wa[c].z, wa[c].w};
-            const uint32_t bs[4] = {wb[c].x, wb[c].y, wb[c].z, wb[c].w};
-            int da = 0, db = 0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                da = dot4(static_cast<int>(as[k]), static_cast<int>(xs[k]), da);
-                db = dot4(static_cast<int>(bs[k]), static_cast<int>(xs[k]), db);
-            }
-            acca += static_cast<float>(da) * (__half2float(sa[g]) * act);
-            accb += static_cast<float>(db) * (__half2float(sb[g]) * act);
+            // sixteen columns starting at 16 * (c * WAVE + lane): one activation group (AGROUP is
+            // 16) and, because a weight group is a whole number of them, one weight group
+            const int chunk = c * WAVE + lane;
+            const int g = chunk >> group_shift;
+            const float act = ascale[chunk];
+            const uint4 xw = *reinterpret_cast<const uint4*>(xq + 16 * chunk);
+            acca += static_cast<float>(dot4x4(wa[c], xw)) * (__half2float(sa[g]) * act);
+            accb += static_cast<float>(dot4x4(wb[c], xw)) * (__half2float(sb[g]) * act);
         }
 #pragma unroll
         for (int m = WAVE / 2; m > 0; m /= 2) {
@@ -399,7 +401,13 @@ torch::Tensor head_logits_int8(torch::Tensor x, torch::Tensor weight, torch::Ten
     TORCH_CHECK(groups > 0 && K % groups == 0, "expected scales that divide 4096 into whole groups");
     const int group_size = K / groups;
     TORCH_CHECK(group_size % 16 == 0, "expected weight groups of at least 16 contiguous inputs");
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0, "expected 16-byte aligned weights");
+    int group_shift = 0;   // group_size = 16 << group_shift, so a chunk's group is a shift
+    for (int t = group_size / 16; t > 1; t >>= 1) ++group_shift;
+    TORCH_CHECK((16 << group_shift) == group_size, "expected power-of-two weight groups");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) % 16 == 0,
+                "expected 16-byte aligned token, norm and weights");
     const c10::cuda::CUDAGuard guard(x.device());
     auto logits = torch::empty({n}, x.options());
     const Greedy g = greedy_args(token, pos, x);
@@ -412,10 +420,10 @@ torch::Tensor head_logits_int8(torch::Tensor x, torch::Tensor weight, torch::Ten
     auto nw = reinterpret_cast<const half*>(norm_weight.data_ptr<at::Half>());
     if (g.fused())
         head_int8<true><<<blocks, THREADS, 0, stream>>>(dst, src, w, sc, nw, static_cast<float>(eps), n,
-                                                        groups, group_size, g.token, g.pos);
+                                                        groups, group_shift, g.token, g.pos);
     else
         head_int8<false><<<blocks, THREADS, 0, stream>>>(dst, src, w, sc, nw, static_cast<float>(eps), n,
-                                                         groups, group_size, nullptr, nullptr);
+                                                         groups, group_shift, nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return logits;
 }
