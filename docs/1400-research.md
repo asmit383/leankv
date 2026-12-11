@@ -45,6 +45,38 @@ Two consequences are easy to miss:
   latency. Cross-XCD atomics are 116–202 ns [measured elsewhere, MI300X], but a
   barrier that waits for all 8 XCDs pays the 3–10% clock spread plus the fence.
 
+### What transfers from MI300X, and what does not
+
+Most published AMD decode work is MI300X. The ratios transfer; the absolute
+numbers do not.
+
+| | MI300X | MI350X | Effect |
+|---|---:|---:|---|
+| HBM | 5.3 TB/s | 8.0 TB/s | read floor 5.0 → **7.06 measured here** |
+| LDS | 64 KB, 32 banks, 128 B/clk | **160 KB, 64 banks, 256 B/clk** | deeper ring, activation staging fits |
+| CUs | 304 | 256 | grids of 256, 8-multiple |
+| IODs | 4 (2 XCDs each) | **2 (4 XCDs each)** | sentinel buffers per IOD, not per XCD pair |
+| L2 | 4 MB/XCD | 4 MB/XCD | same |
+| LLC | 256 MB | 256 MB | int8 head can stay resident |
+
+Consequences:
+
+- The W4A16 study's "load only 72–91%, dequant ~45%" is relative to MI300X's
+  5.0 TB/s floor. On MI350X the floor is 7.06, and our W4A8 ring at 5.23 is
+  **74% of it** — already inside their load-only band. So the 26% gap here is
+  mostly **LDS traffic**, not VALU dequant. The LDS fix comes first; the VALU fix
+  is second.
+- The 160 KB LDS is the MI350X advantage: a 16-page ring per wave plus 32 KB of
+  activations fits, which MI300X could not do.
+- Kog's 0.8–0.9 µs sentinel and topology-aware placement were measured on
+  MI300X's 4-IOD topology. On MI350X's 2 IODs the replication unit is the IOD
+  (4 XCDs), and the barrier tail is the slowest of 8 XCDs; re-measure, do not
+  assume.
+- The directly relevant MI350X/MI355X results are SGLang AMD mono (75%
+  single-user decode), vLLM FlyDSL (GLM-5.2 13.70 → 5.92 ms), TileRT
+  (469 tok/s/user on 8×MI355X), and Fleet (1.13× over Mirage on MI350). Use
+  those for structure; use MI300X only for ratios.
+
 ## 3. Where the 7.06 TB/s goes: the loss taxonomy
 
 | Loss | Measured / published | Size | Fix |
@@ -68,9 +100,11 @@ The single most useful controlled experiment is the **W4A16 study on MI300X**
 | custom HIP GEMV, 1.98 VALU/value | 58–88% |
 
 Their conclusion: *"Memory access is not the limit; arithmetic that does not
-overlap with the loads is."* That is the same 7.06 → 5.23 shape as this repo, and
-it says the arithmetic can be made to overlap: their v3 reaches 88% of the read
-floor on the largest shape with 1.98 VALU ops per weight.
+overlap with the loads is."* That is the same shape as this repo, but read it
+against MI300X's 5.0 TB/s floor, not MI350X's 7.06: on MI350X, 5.23 is **74% of
+the floor**, already in their load-only band. So here the gap is **LDS traffic
+first, VALU second**. Their v3 reaches 88% of the read floor with 1.98 VALU ops
+per weight — that is the target.
 
 ## 4. What every production AMD megakernel does
 
