@@ -188,15 +188,16 @@ if [ "$bench_status" -ne 0 ]; then
 fi
 
 echo "=== summary"
-python - "$log" "$clock_log" "$tag" "$MIN_CLOCK_MHZ" "$CHECK" <<'PY'
+python - "$log" "$clock_log" "$tag" "$MIN_CLOCK_MHZ" "$CHECK" "$PPL_MAX" <<'PY'
 import json
 import os
 import re
 import statistics
 import sys
 
-log_path, clock_path, tag, min_clock, verified = (
-    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5] == "1")
+log_path, clock_path, tag, min_clock, verified, ppl_max = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]),
+    sys.argv[5] == "1", float(sys.argv[6]))
 
 latency = quality = None
 with open(log_path, errors="replace") as handle:
@@ -215,6 +216,9 @@ with open(log_path, errors="replace") as handle:
 
 if latency is None or quality is None:
     print("FAIL: the bench log has no int4 latency/quality JSON line", file=sys.stderr)
+    raise SystemExit(1)
+if quality["ppl"] > ppl_max:
+    print(f"FAIL: bench ppl {quality['ppl']:.4f} exceeds {ppl_max:.4f}", file=sys.stderr)
     raise SystemExit(1)
 
 clocks = []
