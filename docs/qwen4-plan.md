@@ -4,6 +4,13 @@ Working plan, not a result. Every number here is from the published config and m
 (read 10 Dec 2026) or arithmetic on them; nothing has been run. What survives measurement
 goes into the MI350X write-up.
 
+> **Status 10 Dec:** the Mistral two-hand-off probe this plan reuses
+> (`bench_twosync.hip`) measured **16.7 µs/layer for the hand-offs alone** and
+> **35 µs/layer whole** (~890 tok/s on Mistral), against a ≤4 µs gate. The
+> 1,400–2,850 numbers below assume ~2.16 µs per hand-off and are therefore not
+> reachable with the current layout. Re-derive them after the hand-off cost is
+> fixed, or after the layout changes.
+
 Goal: batch-1 greedy decode of Qwen4-35B-A3B (Apache-2.0, released 3 Dec 2026) on one
 MI350X with the recipe from the Mistral work (persistent kernel, per-CU weight ring,
 nontemporal loads, W4A8, two cross-XCD hand-offs per layer), no speculative decoding (the

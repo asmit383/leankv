@@ -52,7 +52,7 @@ python test_w4a8.py && python test_decode_attention.py && python test_decode_hea
 |---|---|
 | `sparse_int4_ext_wave64_direct.cu` | W4A8 projections and their fused epilogues, weight packing |
 | `decode_attention.cu`, `decode_head.cu` | Single-token attention; argmax and position advance |
-| `decode_attention_split.cu`, `decode_head_gemv.cu` | Candidates, not yet timed on MI350X: attention split over 2–8 workgroups per head; lm_head GEMV (FP16 or int8) with the final norm fused (`--attention-splits`, `--head`) |
+| `decode_attention_split.cu`, `decode_head_gemv.cu` | Candidates, timed on MI350X and slower end to end (531/514 tok/s for split attention, 553/541 for the FP16/int8 GEMV head, against 561): attention split over 2–8 workgroups per head; lm_head GEMV with the final norm fused (`--attention-splits`, `--head`) |
 | `mistral_decode.py` | Installs the kernels into Hugging Face Mistral and captures the graph |
 | `decode_layer.cu` | Experimental persistent kernel, all layers in one launch |
 | `bench_sparsity_ablation.py`, `bench_decode_ops.py` | End-to-end and per-operator benchmarks |
