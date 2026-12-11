@@ -63,5 +63,6 @@ python test_w4a8.py && python test_decode_attention.py && python test_decode_hea
 - [One launch for all 32 layers](docs/persistent-kernel.md): the persistent decoder kernel and why it is not faster yet.
 - [The 1400 tokens/s budget](docs/1400-tps.md): the bandwidth arithmetic without speculative decoding, the four levers, and a staged plan with go/no-go gates.
 - [From 890 to 1400](docs/1400-path.md): why the two-hand-off design stopped at 890, the sentinel sync and 3-bit research, and the three experiments that decide 1400.
+- [Complete research](docs/1400-research.md): MI350X hardware limits, the 7.06 → 5.23 TB/s loss taxonomy, every production AMD megakernel, and the 10 software changes to reach 5.5 TB/s with 4-bit.
 - [Activation sparsity on MI350X](docs/activation-sparsity.md): TEAL thresholds and three row-skip kernels, measured against the tiled kernel.
 - [Where it started](docs/nvidia-l4.md): CUDA against Triton on an NVIDIA L4, and the original TEAL and TurboQuant research.
