@@ -60,12 +60,13 @@ __device__ __forceinline__ uint4 ds_read128(const void* p) {
     return v;
 }
 
-template <bool MATH>
+template <bool MATH, bool SCALES = false>
 __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weights,
                                                  const int8_t* __restrict__ x,
                                                  const __half* __restrict__ scales,
                                                  unsigned* __restrict__ out) {
     __shared__ uint4 ring[W][R][64];
+    __shared__ __half ssc[W][TILE_ROWS][GROUPS];
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
     // the lane's 64 activations: half 0 then half 1, 8 dwords each
     int a[16];
@@ -96,6 +97,7 @@ __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weight
     for (int k = 0; k < R - 1; ++k) issue();
 
     int acc[8] = {};
+    int sc = 0;
     for (int gp = 0; gp < PAGES_PER_WAVE; ++gp) {
         issue();
         asm volatile("s_waitcnt vmcnt(%0)" ::"n"(R - 1) : "memory");
@@ -113,6 +115,15 @@ __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weight
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[0] ^= w[i];
         }
+        if (SCALES) {
+            const int tile = blockIdx.x + GRID * wave + (gp / PAGES_PER_TILE) * GRID * W;
+            if (p == 0) {   // stage the whole tile's 512 scales once (1 KB)
+                const __half* base = scales + (long long)tile * TILE_ROWS * GROUPS;
+                for (int i = lane; i < TILE_ROWS * GROUPS; i += 64) ssc[wave][i / GROUPS][i % GROUPS] = base[i];
+                __builtin_amdgcn_wave_barrier();
+            }
+            if ((p & 1) && lane < 32) acc[0] += (int)__half2float(ssc[wave][p / 2][lane]);
+        }
     }
     int total = 0;
 #pragma unroll
@@ -123,17 +134,17 @@ __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weight
     if (total == (int)MAGIC) out[blockIdx.x] = 1;
 }
 
-template <bool MATH>
+template <bool MATH, bool SCALES = false>
 void run(const char* name, const char* w, const int8_t* x, const __half* s, unsigned* out, size_t bytes) {
     hipEvent_t a, b;
     CHECK(hipEventCreate(&a));
     CHECK(hipEventCreate(&b));
-    stream<MATH><<<GRID, W * 64>>>(w, x, s, out);
+    stream<MATH, SCALES><<<GRID, W * 64>>>(w, x, s, out);
     CHECK(hipDeviceSynchronize());
     std::vector<float> ms;
     for (int r = 0; r < 2000; ++r) {
         CHECK(hipEventRecord(a));
-        stream<MATH><<<GRID, W * 64>>>(w, x, s, out);
+        stream<MATH, SCALES><<<GRID, W * 64>>>(w, x, s, out);
         CHECK(hipEventRecord(b));
         CHECK(hipEventSynchronize(b));
         float t;
@@ -165,8 +176,10 @@ int main() {
     CHECK(hipMemset(s, 0, (size_t)ROWS * GROUPS * 2));
     const size_t bytes = wbytes;   // weights only; scales are a separate 3% stream
 
-    run<false>("loads only", w, x, s, out, bytes);
-    run<true>("W4A8, activation in registers", w, x, s, out, bytes);
+    const size_t sbytes = (size_t)ROWS * GROUPS * 2;
+    run<false, false>("loads only", w, x, s, out, bytes);
+    run<true, false>("W4A8, activation in registers", w, x, s, out, bytes);
+    run<true, true>("W4A8 + scales (real projection)", w, x, s, out, bytes + sbytes);
 
     CHECK(hipFree(w));
     CHECK(hipFree(x));
