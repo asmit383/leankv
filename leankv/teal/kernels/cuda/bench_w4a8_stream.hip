@@ -66,7 +66,6 @@ __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weight
                                                  const __half* __restrict__ scales,
                                                  unsigned* __restrict__ out) {
     __shared__ uint4 ring[W][R][64];
-    __shared__ __half ssc[W][TILE_ROWS][GROUPS];
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
     // the lane's 64 activations: half 0 then half 1, 8 dwords each
     int a[16];
@@ -97,32 +96,33 @@ __global__ void __launch_bounds__(W * 64) stream(const char* __restrict__ weight
     for (int k = 0; k < R - 1; ++k) issue();
 
     int acc[8] = {};
-    int sc = 0;
-    for (int gp = 0; gp < PAGES_PER_WAVE; ++gp) {
-        issue();
-        asm volatile("s_waitcnt vmcnt(%0)" ::"n"(R - 1) : "memory");
-        const uint4 cur = ds_read128(&ring[wave][gp % R][lane]);
-        const int p = gp % PAGES_PER_TILE;
-        const unsigned* w = reinterpret_cast<const unsigned*>(&cur);
-        if (MATH) {
-            const int* av = a + (p & 1) * 8;
+    __half sc[TILE_ROWS];   // the tile's 16 scales per lane, one per page p < 16
+    // One iteration per 32-page tile, with the page loop fully unrolled so p (and p/2)
+    // are compile-time. That keeps sc[] in VGPRs instead of local/scratch, and the 16
+    // scale loads are spread one per page: 1..16 pages ahead of their first use, and one
+    // extra vmcnt item per wait so each s_waitcnt still retires exactly one ring page.
+    for (int ti = 0; ti < TILES_PER_WAVE; ++ti) {
+        const int tile = blockIdx.x + GRID * wave + ti * GRID * W;
+        const __half* base = scales + (long long)tile * TILE_ROWS * GROUPS;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                acc[2 * i] = __builtin_amdgcn_sdot4((int)(w[i] & 0x0F0F0F0Fu), av[2 * i], acc[2 * i], false);
-                acc[2 * i + 1] = __builtin_amdgcn_sdot4((int)((w[i] >> 4) & 0x0F0F0F0Fu), av[2 * i + 1], acc[2 * i + 1], false);
-            }
-        } else {
+        for (int p = 0; p < PAGES_PER_TILE; ++p) {
+            issue();
+            asm volatile("s_waitcnt vmcnt(%0)" ::"n"(R - 1) : "memory");
+            const uint4 cur = ds_read128(&ring[wave][p % R][lane]);
+            if (SCALES && p < TILE_ROWS && lane < 32) sc[p] = base[p * GROUPS + lane];
+            const unsigned* w = reinterpret_cast<const unsigned*>(&cur);
+            if (MATH) {
+                const int* av = a + (p & 1) * 8;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[0] ^= w[i];
-        }
-        if (SCALES) {
-            const int tile = blockIdx.x + GRID * wave + (gp / PAGES_PER_TILE) * GRID * W;
-            if (p == 0) {   // stage the whole tile's 512 scales once (1 KB)
-                const __half* base = scales + (long long)tile * TILE_ROWS * GROUPS;
-                for (int i = lane; i < TILE_ROWS * GROUPS; i += 64) ssc[wave][i / GROUPS][i % GROUPS] = base[i];
-                __builtin_amdgcn_wave_barrier();
+                for (int i = 0; i < 4; ++i) {
+                    acc[2 * i] = __builtin_amdgcn_sdot4((int)(w[i] & 0x0F0F0F0Fu), av[2 * i], acc[2 * i], false);
+                    acc[2 * i + 1] = __builtin_amdgcn_sdot4((int)((w[i] >> 4) & 0x0F0F0F0Fu), av[2 * i + 1], acc[2 * i + 1], false);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[0] ^= w[i];
             }
-            if ((p & 1) && lane < 32) acc[0] += (int)__half2float(ssc[wave][p / 2][lane]);
+            if (SCALES && (p & 1) && lane < 32) acc[0] += (int)__half2float(sc[p / 2]);
         }
     }
     int total = 0;
