@@ -64,5 +64,6 @@ python test_w4a8.py && python test_decode_attention.py && python test_decode_hea
 - [The 1400 tokens/s budget](docs/1400-tps.md): the bandwidth arithmetic without speculative decoding, the four levers, and a staged plan with go/no-go gates.
 - [From 890 to 1400](docs/1400-path.md): why the two-hand-off design stopped at 890, the sentinel sync and 3-bit research, and the three experiments that decide 1400.
 - [Complete research](docs/1400-research.md): MI350X hardware limits, the 7.06 → 5.23 TB/s loss taxonomy, every production AMD megakernel, and the 10 software changes to reach 5.5 TB/s with 4-bit.
+- [MI350X-only plan](docs/1400-mi350x.md): why the 350X bottleneck is LDS issue rate (160 KB / 64 banks / `ds_read_b128` 16 cycles), the 2-IOD layout, and the 350X-specific experiments.
 - [Activation sparsity on MI350X](docs/activation-sparsity.md): TEAL thresholds and three row-skip kernels, measured against the tiled kernel.
 - [Where it started](docs/nvidia-l4.md): CUDA against Triton on an NVIDIA L4, and the original TEAL and TurboQuant research.
