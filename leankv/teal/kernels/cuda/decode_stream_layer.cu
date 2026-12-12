@@ -817,7 +817,9 @@ int64_t stream_scratch_bytes() { return S_END; }
 
 // One decoder layer in one launch.  epoch: one int32, zeroed once and kept (it is the launch
 // number that rotates the hand-off buffers); scratch: stream_scratch_bytes(), filled with
-// 0x7F bytes (NaN) once and kept.
+// 0xFF bytes once and kept (0xFFFF is an fp16 NaN and 0xFFFFFFFF an fp32 NaN; 0x7F bytes
+// would not do: 0x7F7F7F7F is a finite fp32, so the first launch's attention combine could
+// take an unwritten partial as ready).
 torch::Tensor stream_layer(torch::Tensor h_in, torch::Tensor table, int64_t layer, int64_t capacity, double eps,
                            torch::Tensor cos, torch::Tensor sin, torch::Tensor position, torch::Tensor slot,
                            torch::Tensor scratch, torch::Tensor epoch,

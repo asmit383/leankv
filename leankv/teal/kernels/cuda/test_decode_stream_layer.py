@@ -70,7 +70,8 @@ position = torch.full((1,), POS, dtype=torch.long, device="cuda")
 slot = position.clone()
 keys0 = torch.randn(1, 8, CAP, 128, device="cuda").half()
 values0 = torch.randn(1, 8, CAP, 128, device="cuda").half()
-scratch = torch.full((stream_ext.stream_scratch_bytes() // 4,), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+# 0xFF bytes: NaN as fp16 and as fp32 (the attention partials); 0x7F7F7F7F is a finite fp32
+scratch = torch.full((stream_ext.stream_scratch_bytes() // 4,), -1, dtype=torch.int32, device="cuda")
 epoch = torch.zeros(1, dtype=torch.int32, device="cuda")
 
 
