@@ -176,6 +176,8 @@ def main():
                         help="int4 modes also quantize lm_head, with the final RMSNorm fused into it")
     parser.add_argument("--attention-splits", type=int, default=1,
                         help="int4 modes: workgroups per attention head (decode_attention_split.cu when > 1)")
+    parser.add_argument("--stream-layers", action="store_true",
+                        help="int4 modes: every decoder layer as one decode_stream_layer.cu launch")
     parser.add_argument("--fused-attention", action="store_true",
                         help="int4 modes: attention inside the QKV launch (qkv_attend)")
     parser.add_argument("--head", choices=["fp16", "int8"],
@@ -197,7 +199,7 @@ def main():
     emit("settings", model=MODEL, gpu=gpu.name, torch=torch.__version__, rocm=torch.version.hip,
          transformers=transformers_version, capacity=CAPACITY, steps=STEPS, prompts=PROMPTS,
          repeats=args.repeats, modes=args.modes, split="validation", corpus_tokens=len(ids), windows=len(starts),
-         attention_splits=args.attention_splits, fused_attention=args.fused_attention,
+         attention_splits=args.attention_splits, fused_attention=args.fused_attention, stream_layers=args.stream_layers,
          head=args.head or ("int4" if args.int4_head else "stock"),
          token_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
     ext = load_ext("sparse_int4_ext_wave64_direct", 64)
@@ -212,6 +214,9 @@ def main():
                          mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None, head=args.int4_head)
             install_decode_ops(model, CAPACITY, attention_splits=args.attention_splits, head=args.head,
                                fused_attention=args.fused_attention)
+            if args.stream_layers:
+                from mistral_decode import install_stream_layers
+                install_stream_layers(model, lambda i, kind: data.get(f"{i}_{kind}", 0.))
         decode = Decode(model)
         graph = decode.capture(decode.greedy)
         for prompt in prompts:

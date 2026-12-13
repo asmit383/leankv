@@ -45,6 +45,7 @@ CHECK_STEPS=${CHECK_STEPS:-128}
 ATTN_SPLITS=${ATTN_SPLITS:-1}
 HEAD=${HEAD:-}
 MONOKERNEL=${MONOKERNEL:-0}
+STREAM=${STREAM:-0}   # 1 = every layer as one decode_stream_layer.cu launch (--stream-layers)
 PPL_MAX=${PPL_MAX:-10.617}
 MIN_CLOCK_MHZ=${MIN_CLOCK_MHZ:-1500}
 
@@ -73,11 +74,13 @@ case "$HEAD" in
   *) echo "HEAD must be fp16, int8, int4, or empty (got '$HEAD')" >&2; exit 2 ;;
 esac
 if [ "$MONO" = 1 ]; then candidate_flags+=(--fused-attention); fi
+if [ "$STREAM" = 1 ]; then candidate_flags+=(--stream-layers); fi
 
 tag="base"
 if [ "$ATTN_SPLITS" != 1 ]; then tag="split${ATTN_SPLITS}"; fi
 if [ -n "$HEAD" ]; then tag="${tag}_head${HEAD}"; fi
 if [ "$MONO" = 1 ]; then tag="${tag}_mono"; fi
+if [ "$STREAM" = 1 ]; then tag="${tag}_stream"; fi
 
 mkdir -p logs_e2e
 log="logs_e2e/${tag}.bench.log"
@@ -109,6 +112,7 @@ if [ "$CHECK" = "1" ]; then
     int4) check_flags+=(--int4-head) ;;
   esac
   if [ "$MONO" = 1 ]; then check_flags+=(--fused-attention); fi
+  if [ "$STREAM" = 1 ]; then check_flags+=(--stream-layers); fi
   if ! python -u check_e2e.py "${check_flags[@]}" 2>&1 | tee "logs_e2e/${tag}.check.log"; then
     echo "FAIL: correctness gate failed; no latency was measured for $tag" >&2
     exit 1

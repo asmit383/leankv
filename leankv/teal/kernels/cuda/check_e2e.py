@@ -45,6 +45,7 @@ def parse_args():
                              "skip recomputing perplexity")
     parser.add_argument("--attention-splits", type=int, default=1)
     parser.add_argument("--fused-attention", action="store_true")
+    parser.add_argument("--stream-layers", action="store_true")
     parser.add_argument("--head", choices=["fp16", "int8"])
     parser.add_argument("--int4-head", action="store_true")
     args = parser.parse_args()
@@ -72,6 +73,9 @@ def build_model(args):
                  head=args.int4_head)
     install_decode_ops(model, bench.CAPACITY, attention_splits=args.attention_splits,
                        head=args.head, fused_attention=args.fused_attention)
+    if args.stream_layers:
+        from mistral_decode import install_stream_layers
+        install_stream_layers(model)
     return model
 
 

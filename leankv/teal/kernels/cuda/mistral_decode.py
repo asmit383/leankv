@@ -217,6 +217,91 @@ def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, hea
     model._leankv_greedy_advance = load_ext("decode_head").greedy_advance
 
 
+@torch.no_grad()
+def install_stream_layers(model, threshold=lambda layer, kind: 0.0):
+    """Decode only, gfx950: every decoder layer runs as one stream_layer launch
+    (decode_stream_layer.cu) on W4A8 weights quantized as install_int4 does them: the
+    production pack_weights layout, permuted once into the ring's page order. Prefill and
+    every non-decode call keep the layer's existing forward. Call after install_int4 and
+    install_decode_ops; the final norm and lm_head are untouched."""
+    from ext_build import load_ext
+    direct = load_ext("sparse_int4_ext_wave64_direct", 64)
+    stream = load_ext("decode_stream_layer")
+    layers = model.model.layers
+    device = model.model.norm.weight.device
+    first = layers[0].self_attn
+    if (first.num_heads, first.num_key_value_heads, first.head_dim, first.hidden_size) != (32, 8, 128, 4096):
+        raise ValueError("stream layers need Mistral-7B shapes")
+
+    def quantize(W):   # install_int4's int4: group-128 scale max|w| / 7, offset binary
+        out, inn = W.shape
+        Wg = W.float().reshape(out, inn // 128, 128)
+        scale = (Wg.abs().amax(2, keepdim=True) / 7).clamp_min(1e-8)
+        q = (Wg / scale).round().clamp(-8, 7).reshape(out, inn)
+        u = (q + 8).to(torch.uint8).t().contiguous()
+        packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+        return (stream.stream_pack(direct.pack_weights(packed.to(device)), inn),
+                scale.squeeze(2).contiguous().half().to(device))   # scales [N, K / 128]
+
+    def pair_rows(w):   # mistral_qkv: RoPE's two channels in adjacent outputs
+        return w.reshape(-1, 2, 64, 4096).transpose(1, 2).reshape(-1, 4096)
+
+    weights = []
+    for layer in layers:
+        at, mlp = layer.self_attn, layer.mlp
+        weights.append(dict(
+            qkv=quantize(torch.cat((pair_rows(at.q_proj.weight), pair_rows(at.k_proj.weight), at.v_proj.weight))),
+            o=quantize(at.o_proj.weight),
+            gu=quantize(torch.stack((mlp.gate_proj.weight, mlp.up_proj.weight), 1).flatten(0, 1)),
+            dn=quantize(mlp.down_proj.weight)))
+    thresholds = torch.tensor([[threshold(i, kind) for kind in ("qkv", "o", "gateup", "down")]
+                               for i in range(len(layers))], dtype=torch.float32)
+    state = {"keys": None, "table": None}
+    scratch = torch.full((stream.stream_scratch_bytes() // 4,), -1, dtype=torch.int32, device=device)   # NaN sentinels
+    epoch = torch.zeros(1, dtype=torch.int32, device=device)
+    eps = layers[0].input_layernorm.variance_epsilon
+
+    def table(cache):
+        # the table holds the cache pointers; StaticCache.reset() zeroes in place, so one table per cache
+        if state["keys"] != cache.key_cache[0].data_ptr():
+            w = weights
+            state["table"] = stream.pack_stream_layers(
+                [x["qkv"][0] for x in w], [x["qkv"][1] for x in w], [x["o"][0] for x in w], [x["o"][1] for x in w],
+                [x["gu"][0] for x in w], [x["gu"][1] for x in w], [x["dn"][0] for x in w], [x["dn"][1] for x in w],
+                [l.input_layernorm.weight for l in layers], [l.post_attention_layernorm.weight for l in layers],
+                list(cache.key_cache), list(cache.value_cache), thresholds)
+            state["keys"] = cache.key_cache[0].data_ptr()
+        return state["table"]
+
+    rope = {}
+
+    def rotary(capacity):
+        if capacity not in rope:
+            positions = torch.arange(capacity, device=device).unsqueeze(0)
+            cos, sin = first.rotary_emb(model.model.norm.weight, positions)
+            rope[capacity] = (cos.contiguous(), sin.contiguous())
+        return rope[capacity]
+
+    for index, layer in enumerate(layers):
+        original = layer.forward
+
+        def forward(hidden_states, attention_mask=None, position_ids=None, past_key_value=None,
+                    output_attentions=False, use_cache=False, cache_position=None, index=index, original=original,
+                    **kwargs):
+            if (hidden_states.shape != (1, 1, 4096) or type(past_key_value) is not StaticCache
+                    or output_attentions or not hidden_states.is_contiguous()):
+                return original(hidden_states, attention_mask, position_ids, past_key_value,
+                                output_attentions, use_cache, cache_position, **kwargs)
+            capacity = past_key_value.key_cache[index].size(2)
+            cos, sin = rotary(capacity)
+            output = stream.stream_layer(hidden_states, table(past_key_value), index, capacity, eps, cos, sin,
+                                         position_ids.reshape(-1).contiguous(), cache_position.contiguous(),
+                                         scratch, epoch)
+            return (output, past_key_value) if use_cache else (output,)
+
+        layer.forward = forward
+
+
 def _gemv_head(model, kind):
     """Decode-only lm_head on decode_head_gemv.cu: a streaming GEMV over fp16 weights, or W8A16
     int8 weights with one scale per row and 128 inputs, with the final RMSNorm fused in."""
