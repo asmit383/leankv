@@ -104,19 +104,24 @@ constexpr int STREAM = 2, COHERENT = 1 | 16, POLL = COHERENT | (1u << 31);
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* base) {
     return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), 0, 0x7fffffff, 0x00020000);
 }
-__device__ __forceinline__ uint4 ld128(const void* base, int off, int aux) {
+// The cache-policy field of a buffer instruction must be a compile-time constant.
+template <int AUX>
+__device__ __forceinline__ uint4 ld128(const void* base, int off) {
     using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
-    const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc(base), off, 0, aux);
+    const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc(base), off, 0, AUX);
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
-__device__ __forceinline__ unsigned ld32(const void* base, int off, int aux) {
-    return __builtin_amdgcn_raw_buffer_load_b32(rsrc(base), off, 0, aux);
+template <int AUX>
+__device__ __forceinline__ unsigned ld32(const void* base, int off) {
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc(base), off, 0, AUX);
 }
-__device__ __forceinline__ void st32(void* base, int off, unsigned v, int aux) {
-    __builtin_amdgcn_raw_buffer_store_b32(v, rsrc(base), off, 0, aux);
+template <int AUX>
+__device__ __forceinline__ void st32(void* base, int off, unsigned v) {
+    __builtin_amdgcn_raw_buffer_store_b32(v, rsrc(base), off, 0, AUX);
 }
-__device__ __forceinline__ void st16(void* base, int off, unsigned short v, int aux) {
-    __builtin_amdgcn_raw_buffer_store_b16(v, rsrc(base), off, 0, aux);
+template <int AUX>
+__device__ __forceinline__ void st16(void* base, int off, unsigned short v) {
+    __builtin_amdgcn_raw_buffer_store_b16(v, rsrc(base), off, 0, AUX);
 }
 
 __device__ __forceinline__ bool isnan16(unsigned v) {
@@ -218,14 +223,14 @@ __device__ __forceinline__ void prepare(const half* src, const half* norm, float
             if (POLLED) {
                 // the sentinel retry: this thread waits only for the 16 bytes it will read
                 do {
-                    raw = ld128(src, k * 2, POLL);
+                    raw = ld128<POLL>(src, k * 2);
                     if (anynan(raw)) __builtin_amdgcn_s_sleep(2);
                 } while (anynan(raw));
             } else {
                 // h_in is only read in this launch (the previous layer's output, or the caller's),
                 // so a normal cached load is right: the 8 KB stays in the per-XCD L2 for the other
                 // workgroups instead of being fetched from HBM 256 times.
-                raw = ld128(src, k * 2, 0);
+                raw = ld128<0>(src, k * 2);
             }
             *reinterpret_cast<uint4*>(act_half + t * 8) = raw;
             if (NORM) {
@@ -315,9 +320,9 @@ __device__ __forceinline__ void attend_body(const half* q_buf, const half* kv_fr
     const half* vf = kf + DIM;
     if (wave == 0) {
         unsigned qp, kp, vp;
-        do { qp = ld32(q_buf, (head * DIM + 2 * lane) * 2, POLL); } while (nan2(qp));
-        do { kp = ld32(kf, (2 * lane) * 2, POLL); } while (nan2(kp));
-        do { vp = ld32(vf, (2 * lane) * 2, POLL); } while (nan2(vp));
+        do { qp = ld32<POLL>(q_buf, (head * DIM + 2 * lane) * 2); } while (nan2(qp));
+        do { kp = ld32<POLL>(kf, (2 * lane) * 2); } while (nan2(kp));
+        do { vp = ld32<POLL>(vf, (2 * lane) * 2); } while (nan2(vp));
         sh.q[2 * lane] = __half2float(h_lo(qp));
         sh.q[2 * lane + 1] = __half2float(h_hi(qp));
         sh.kc[2 * lane] = __half2float(h_lo(kp));
@@ -384,11 +389,11 @@ __device__ __forceinline__ void attend_body(const half* q_buf, const half* kv_fr
         // unnormalized (max, sum, output) of this chunk; the combiner applies the log-sum-exp
         // weights across the four chunks, so the per-chunk normalisation must not be applied here
         float* p = part_out + (size_t)(head * 4 + chunk) * (DIM + 2);
-        st32(p, (2 * lane) * 4, __float_as_uint(r0), COHERENT);
-        st32(p, (2 * lane + 1) * 4, __float_as_uint(r1), COHERENT);
+        st32<COHERENT>(p, (2 * lane) * 4, __float_as_uint(r0));
+        st32<COHERENT>(p, (2 * lane + 1) * 4, __float_as_uint(r1));
         if (lane == 0) {
-            st32(p, DIM * 4, __float_as_uint(M), COHERENT);
-            st32(p, (DIM + 1) * 4, __float_as_uint(den), COHERENT);
+            st32<COHERENT>(p, DIM * 4, __float_as_uint(M));
+            st32<COHERENT>(p, (DIM + 1) * 4, __float_as_uint(den));
         }
     }
     __syncthreads();
@@ -400,7 +405,7 @@ __device__ __forceinline__ void attend_body(const half* q_buf, const half* kv_fr
             const float* p = part_out + (size_t)(head * 4 + c) * (DIM + 2);
             for (int i = lane; i < DIM + 2; i += 64) {
                 unsigned v;
-                do { v = ld32(p, i * 4, POLL); } while (nan32(v));
+                do { v = ld32<POLL>(p, i * 4); } while (nan32(v));
                 sh.other[c - 1][i] = __uint_as_float(v);
             }
         }
@@ -420,7 +425,7 @@ __device__ __forceinline__ void attend_body(const half* q_buf, const half* kv_fr
         }
         const half ha = __float2half(dsum > 0.f ? a0 / dsum : 0.f);
         const half hb = __float2half(dsum > 0.f ? a1 / dsum : 0.f);
-        st32(attn_out, (head * DIM + 2 * lane) * 2, pack_h(ha, hb), COHERENT);
+        st32<COHERENT>(attn_out, (head * DIM + 2 * lane) * 2, pack_h(ha, hb));
     }
     // the other waves must not start the o_proj phase, which reuses this shared memory,
     // before the combiner has finished reading the partials
@@ -466,6 +471,7 @@ union alignas(16) Scratch {
     AttnShared attn;
 };
 
+static_assert(3 * PAGES4 < RING && 2 * PAGES4 < RING && 2 * PAGESF < RING, "QKV, o_proj and down shares fit the ring");
 __global__ void __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(2)))
 stream_layer_kernel(LayerRun S, int layer) {
     __shared__ __attribute__((aligned(16))) uint4 ring_all[WAVES][RING][64];
@@ -475,7 +481,7 @@ stream_layer_kernel(LayerRun S, int layer) {
     const LayerArgs& W = S.layers[layer];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int g = blockIdx.x * WAVES + wave;   // this wave's index in the 2048-wave grid
-    const unsigned e = ld32(S.epoch, 0, COHERENT);
+    const unsigned e = ld32<COHERENT>(S.epoch, 0);
     const int copy = (int)(e & 1u), other = copy ^ 1;
 
     // Ring access, in the kernel so the direct-to-LDS copies keep the shared arrays' address
@@ -504,19 +510,19 @@ stream_layer_kernel(LayerRun S, int layer) {
     {
         const int lo = blockIdx.x * 16, hi = lo + 16;
         for (int i = lo + tid; i < hi; i += THREADS) {
-            st16(S.q_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16, COHERENT);
-            st16(S.attn_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16, COHERENT);
-            st16(S.h2_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16, COHERENT);
+            st16<COHERENT>(S.q_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16);
+            st16<COHERENT>(S.attn_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16);
+            st16<COHERENT>(S.h2_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16);
         }
         const int klo = blockIdx.x * 8, khi = klo + 8;
         for (int i = klo + tid; i < khi; i += THREADS)
-            st16(S.kv_fresh, (other * (KV_HEADS * 2 * DIM) + i) * 2, (unsigned short)NAN16, COHERENT);
+            st16<COHERENT>(S.kv_fresh, (other * (KV_HEADS * 2 * DIM) + i) * 2, (unsigned short)NAN16);
         const int glo = blockIdx.x * 56, ghi = glo + 56;
         for (int i = glo + tid; i < ghi; i += THREADS)
-            st16(S.g_buf, (other * FF + i) * 2, (unsigned short)NAN16, COHERENT);
+            st16<COHERENT>(S.g_buf, (other * FF + i) * 2, (unsigned short)NAN16);
         const int plo = blockIdx.x * 65, phi = plo + 65;
         for (int i = plo + tid; i < phi; i += THREADS)
-            st32(S.attn_part, (other * (HEADS * 4 * (DIM + 2)) + i) * 4, NAN32, COHERENT);
+            st32<COHERENT>(S.attn_part, (other * (HEADS * 4 * (DIM + 2)) + i) * 4, NAN32);
     }
 
     // ======================= QKV: 6144 rows, 3 per wave =====================================
@@ -525,7 +531,7 @@ stream_layer_kernel(LayerRun S, int layer) {
         const int row0 = 3 * g;
         Ring R;
         R.init(W.qkv_w, W.qkv_s, row0, PAGES4, 3 * PAGES4, GPROW4, wave, lane);
-        prefetch(R, 4);
+        prefetch(R, R.total);   // the phase's whole share (<= RING - 1 pages) in flight across the wait
         prepare<HIDDEN, false, true>(S.h_in, W.input_norm, S.eps, W.t_qkv, sh.proj.act_half, sh.proj.act_q,
                                      sh.proj.qsum, sh.proj.ascale, &sh.proj.inv, sh.proj.ss);
         prefetch(R, R.total);
@@ -565,27 +571,27 @@ stream_layer_kernel(LayerRun S, int layer) {
                 const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
                 const half u = __hsub(mul16(a0, c), mul16(b0, s));
                 const half v = __hadd(mul16(b0, c), mul16(a0, s));
-                st16(S.q_buf + copy * HIDDEN, (h * DIM + d) * 2, __half_as_ushort(u), COHERENT);
-                st16(S.q_buf + copy * HIDDEN, (h * DIM + d + 64) * 2, __half_as_ushort(v), COHERENT);
+                st16<COHERENT>(S.q_buf + copy * HIDDEN, (h * DIM + d) * 2, __half_as_ushort(u));
+                st16<COHERENT>(S.q_buf + copy * HIDDEN, (h * DIM + d + 64) * 2, __half_as_ushort(v));
             } else if (n0 < 5120) {   // key: the cache and this launch's fresh row
                 const int rel = n0 - 4096, kh = rel / DIM, d = (rel % DIM) / 2;
                 const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
                 const half u = __hsub(mul16(a0, c), mul16(b0, s));
                 const half v = __hadd(mul16(b0, c), mul16(a0, s));
                 const int base = (kh * S.capacity + slot) * DIM;
-                st16(W.keys, (base + d) * 2, __half_as_ushort(u), COHERENT);
-                st16(W.keys, (base + d + 64) * 2, __half_as_ushort(v), COHERENT);
+                st16<COHERENT>(W.keys, (base + d) * 2, __half_as_ushort(u));
+                st16<COHERENT>(W.keys, (base + d + 64) * 2, __half_as_ushort(v));
                 const int fb = copy * (KV_HEADS * 2 * DIM) + (kh * 2) * DIM;
-                st16(S.kv_fresh, (fb + d) * 2, __half_as_ushort(u), COHERENT);
-                st16(S.kv_fresh, (fb + d + 64) * 2, __half_as_ushort(v), COHERENT);
+                st16<COHERENT>(S.kv_fresh, (fb + d) * 2, __half_as_ushort(u));
+                st16<COHERENT>(S.kv_fresh, (fb + d + 64) * 2, __half_as_ushort(v));
             } else {   // value
                 const int rel = n0 - 5120, kh = rel / DIM, dim = rel % DIM;
                 const int base = (kh * S.capacity + slot) * DIM;
-                st16(W.values, (base + dim) * 2, __half_as_ushort(a0), COHERENT);
-                st16(W.values, (base + dim + 1) * 2, __half_as_ushort(b0), COHERENT);
+                st16<COHERENT>(W.values, (base + dim) * 2, __half_as_ushort(a0));
+                st16<COHERENT>(W.values, (base + dim + 1) * 2, __half_as_ushort(b0));
                 const int fb = copy * (KV_HEADS * 2 * DIM) + (kh * 2 + 1) * DIM;
-                st16(S.kv_fresh, (fb + dim) * 2, __half_as_ushort(a0), COHERENT);
-                st16(S.kv_fresh, (fb + dim + 1) * 2, __half_as_ushort(b0), COHERENT);
+                st16<COHERENT>(S.kv_fresh, (fb + dim) * 2, __half_as_ushort(a0));
+                st16<COHERENT>(S.kv_fresh, (fb + dim + 1) * 2, __half_as_ushort(b0));
             }
         }
     }
@@ -605,7 +611,7 @@ stream_layer_kernel(LayerRun S, int layer) {
         const int row0 = 2 * g;
         Ring R;
         R.init(W.o_w, W.o_s, row0, PAGES4, 2 * PAGES4, GPROW4, wave, lane);
-        prefetch(R, 4);
+        prefetch(R, R.total);   // the phase's whole share (<= RING - 1 pages) in flight across the wait
         prepare<HIDDEN, true, false>(S.attn_buf + copy * HIDDEN, nullptr, 0.f, W.t_o, sh.proj.act_half,
                                      sh.proj.act_q, sh.proj.qsum, sh.proj.ascale, &sh.proj.inv, sh.proj.ss);
         prefetch(R, R.total);
@@ -629,10 +635,10 @@ stream_layer_kernel(LayerRun S, int layer) {
             out[r] = wave_sum(acc);
         }
         if (lane == 0) {
-            const unsigned hin = ld32(S.h_in, row0 * 2, COHERENT);
+            const unsigned hin = ld32<COHERENT>(S.h_in, row0 * 2);
             const half y0 = __hadd(__float2half(out[0]), h_lo(hin));
             const half y1 = __hadd(__float2half(out[1]), h_hi(hin));
-            st32(S.h2_buf + copy * HIDDEN, row0 * 2, pack_h(y0, y1), COHERENT);
+            st32<COHERENT>(S.h2_buf + copy * HIDDEN, row0 * 2, pack_h(y0, y1));
         }
     }
 
@@ -642,7 +648,7 @@ stream_layer_kernel(LayerRun S, int layer) {
         const int row0 = 14 * g;
         Ring R;
         R.init(W.gu_w, W.gu_s, row0, PAGES4, 14 * PAGES4, GPROW4, wave, lane);
-        prefetch(R, 4);
+        prefetch(R, RING - 1);   // a full ring in flight across the hand-off wait
         prepare<HIDDEN, true, true>(S.h2_buf + copy * HIDDEN, W.post_norm, S.eps, W.t_gu, sh.proj.act_half,
                                     sh.proj.act_q, sh.proj.qsum, sh.proj.ascale, &sh.proj.inv, sh.proj.ss);
         prefetch(R, RING - 1);
@@ -679,7 +685,7 @@ stream_layer_kernel(LayerRun S, int layer) {
                 const half up = __float2half(out[2 * i + 1]);
                 const float x = __half2float(gate);
                 const half act = __float2half(x / (1.f + expf(-x)));
-                st16(S.g_buf + copy * FF, (row0 / 2 + i) * 2, __half_as_ushort(__hmul(act, up)), COHERENT);
+                st16<COHERENT>(S.g_buf + copy * FF, (row0 / 2 + i) * 2, __half_as_ushort(__hmul(act, up)));
             }
         }
     }
@@ -690,7 +696,7 @@ stream_layer_kernel(LayerRun S, int layer) {
         const int row0 = 2 * g;
         Ring R;
         R.init(W.dn_w, W.dn_s, row0, PAGESF, 2 * PAGESF, GPROWF, wave, lane);
-        prefetch(R, 4);
+        prefetch(R, R.total);   // the phase's whole share (<= RING - 1 pages) in flight across the wait
         prepare<FF, true, false>(S.g_buf + copy * FF, nullptr, 0.f, W.t_dn, sh.proj.act_half, sh.proj.act_q,
                                  sh.proj.qsum, sh.proj.ascale, &sh.proj.inv, sh.proj.ss);
         prefetch(R, R.total);
@@ -709,16 +715,16 @@ stream_layer_kernel(LayerRun S, int layer) {
             out[r] = wave_sum(acc);
         }
         if (lane == 0) {
-            const unsigned h2 = ld32(S.h2_buf + copy * HIDDEN, row0 * 2, COHERENT);
+            const unsigned h2 = ld32<COHERENT>(S.h2_buf + copy * HIDDEN, row0 * 2);
             const half y0 = __hadd(__float2half(out[0]), h_lo(h2));
             const half y1 = __hadd(__float2half(out[1]), h_hi(h2));
-            st32(S.h_out, row0 * 2, pack_h(y0, y1), COHERENT);
+            st32<COHERENT>(S.h_out, row0 * 2, pack_h(y0, y1));
         }
     }
 
     // The epoch advances only after this workgroup has consumed every other workgroup's
     // gate/up and down values, so every workgroup has read it before it changes.
-    if (blockIdx.x == 0 && tid == 0) st32(S.epoch, 0, e + 1, COHERENT);
+    if (blockIdx.x == 0 && tid == 0) st32<COHERENT>(S.epoch, 0, e + 1);
 }
 
 }  // namespace
