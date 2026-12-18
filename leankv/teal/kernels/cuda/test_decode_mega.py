@@ -89,6 +89,60 @@ class Reference:
         return logits, kv
 
 
+def roof():
+    """Best device copy of 2 GiB, in TB/s of bytes read plus written."""
+    n = 2 * 1024 ** 3
+    a = torch.empty(n, dtype=torch.uint8, device="cuda")
+    b = torch.empty_like(a)
+    best = 0.0
+    for _ in range(10):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        b.copy_(a)
+        torch.cuda.synchronize()
+        best = max(best, 2 * n / (time.perf_counter() - t0))
+    del a, b
+    torch.cuda.empty_cache()
+    return best / 1e12
+
+
+def trace_report(mega):
+    """Where the last step's time went (MEGA_TRACE build): per phase the median and the latest SM,
+    measured from each layer's first start; and the producer's slot waits (HBM idle on that SM)."""
+    nsm = mega.sched_sm.shape[0]
+    tr = mega.trace.view(nsm, 448).cpu().double()
+    names = ["layer start", "QKV can start", "QKV rows done", "attn can start", "attn done", "o can start",
+             "o rows done", "gu can start", "gu rows done", "down can start", "down rows done"]
+    groups = mega.sched_sm[:, 0].cpu()
+    start = tr[:, 0].min()
+    end = tr[:, 440].max()
+    print(f"trace: step {(tr[:, 352 + 1].max() - start) / 1e3:.1f} us to the last head row, producer end "
+          f"{(end - start) / 1e3:.1f} us", flush=True)
+    layers = range(4, 28)
+    rows = []
+    for e, name in enumerate(names):
+        rel = []
+        for l in layers:
+            col = tr[:, l * 11 + e]
+            base = tr[:, l * 11].min()
+            if e in (1, 2):
+                col = col[groups >= 0]
+            if e in (3, 4):
+                col = col[col > 0]
+                if len(col) == 0:
+                    continue
+            rel.append(((col - base).median().item(), (col - base).max().item()))
+        if rel:
+            med = sum(r[0] for r in rel) / len(rel) / 1e3
+            mx = sum(r[1] for r in rel) / len(rel) / 1e3
+            rows.append(f"  {name:15s} median {med:7.2f} us  latest {mx:7.2f} us")
+    layer_us = (tr[:, 27 * 11].min() - tr[:, 4 * 11].min()).item() / 23 / 1e3
+    print(f"trace: layers 4-27, {layer_us:.2f} us per layer; events from the layer's first start:", flush=True)
+    print("\n".join(rows), flush=True)
+    stall = tr[:, 400:433].sum(1) / 1e3
+    print(f"trace: producer slot waits per SM per step: median {stall.median().item():.1f} us, "
+          f"max {stall.max().item():.1f} us, min {stall.min().item():.1f} us", flush=True)
+
 @torch.inference_mode()
 def main():
     from transformers import AutoModelForCausalLM, AutoTokenizer, StaticCache
@@ -99,6 +153,8 @@ def main():
     parser.add_argument("--replays", type=int, default=1000)
     parser.add_argument("--greedy-steps", type=int, default=128)
     parser.add_argument("--skip-reference", action="store_true")
+    parser.add_argument("--trace", action="store_true",
+                        help="MEGA_TRACE build: print where one step's time goes (skips G0)")
     args = parser.parse_args()
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -107,7 +163,7 @@ def main():
                                                  attn_implementation="sdpa").to("cuda").eval()
     gpu = torch.cuda.get_device_properties(0)
     t0 = time.time()
-    mega = install_mega(model, CAPACITY)
+    mega = install_mega(model, CAPACITY, trace=args.trace)
     print(f"gpu {gpu.name} sms {gpu.multi_processor_count} ring {mega.ext.mega_ring()} slots "
           f"smem {mega.ext.mega_smem_bytes()} B group {mega.gsize} stream {mega.stream.numel() / 1e9:.3f} GB "
           f"packed in {time.time() - t0:.1f} s", flush=True)
@@ -124,7 +180,7 @@ def main():
         return out.argmax(-1, keepdim=True), prompt.shape[1]
 
     # ---- G0: logits and K/V against the PyTorch W4A8 reference ----
-    if not args.skip_reference:
+    if not args.skip_reference and not args.trace:
         ref = Reference(model)
         token, start = prefill()
         worst, agree = 0.0, 0
@@ -198,8 +254,19 @@ def main():
         graph.replay()
     torch.cuda.synchronize()
     ms = (time.perf_counter() - t0) * 1000 / n
-    print(f"timing: {ms * 1000:.1f} us/token, {1000 / ms:.1f} tok/s, stream {mega.stream.numel() / ms / 1e9:.2f} TB/s "
-          f"(weights only)", flush=True)
+    floor_tb = roof()
+    floor_us = mega.stream.numel() / floor_tb / 1e6
+    print(f"timing: {ms * 1000:.1f} us/token, {1000 / ms:.1f} tok/s, stream {mega.stream.numel() / ms / 1e9:.2f} TB/s; "
+          f"roof {floor_tb:.3f} TB/s -> floor {floor_us:.1f} us, overhead {ms * 1000 - floor_us:.1f} us/token",
+          flush=True)
+    if args.trace:
+        t, p = prefill()
+        tok_dev.copy_(t)
+        pos_dev.fill_(p)
+        for _ in range(40):
+            mega.greedy(tok_dev, pos_dev, cache)
+        torch.cuda.synchronize()
+        trace_report(mega)
 
     # ---- G2: bit-identical replays of one logits step ----
     t, p = prefill()

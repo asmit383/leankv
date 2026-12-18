@@ -1,33 +1,39 @@
 // decode_mega.cu -- one Mistral-7B decode step (32 layers, final norm, lm_head, argmax) in one
 // persistent launch, batch 1, W4A8.  Design and budget: docs/b300-1400.md.
 //
-// One block per SM, 9 warps.  Warp 8 is the producer: it copies this SM's weight stream (every
-// byte the SM will consume this token, laid out on the host in consumption order) into a ring of
-// RING shared-memory slots, one mbarrier per slot, and never waits on an activation.  On sm_90+
-// a slot is one TMA bulk copy; on sm_80/86 the warp issues 16-byte cp.async and arrives with
-// cp.async.mbarrier.arrive, so the same kernel runs on an RTX 3090 for correctness.  Warps 0-7
-// are the consumers: they wait for a slot, take the weights into registers, free the slot and
-// compute.  A hand-off wait therefore never stops the weight stream; only a full ring does.
+// One block per SM, 9 warps.  Warp 8 is the producer: it claims a phase's weight chunks from a
+// shared counter (several claims in flight), copies each claimed chunk into a ring of RING
+// shared-memory slots (one mbarrier per slot, the chunk's index beside it) and never waits on an
+// activation; when a phase's counter runs out it queues an end-of-phase marker and moves on to the
+// next phase.  So an SM that streams faster takes more chunks, and every phase ends within about
+// one chunk of its last byte on every SM.  On sm_90+ a slot is one TMA bulk copy; on sm_80/86 the
+// warp issues 16-byte cp.async and arrives with cp.async.mbarrier.arrive, so the same kernel runs
+// on an RTX 3090 for correctness.  Warps 0-7 are the consumers: they wait for a slot, take the
+// weights into registers, free the slot and compute.  A hand-off wait never stops the weight
+// stream; only a full ring does.
 //
 // Per layer (8 SM groups, one per KV head; spare SMs when the SM count is not a multiple of 8):
 //   QKV     group g: the 768 rows of KV head g (4 q heads, k, v), RMSNorm, RoPE, new K/V row
 //   attn    group g: positions split over the first n_split SMs of the group; the last to
 //           arrive combines the partials and publishes 512 attention outputs
-//   o_proj  every SM: rows of o_proj + residual -> h1                       (waits 8 groups)
-//   gate/up every SM: RMSNorm, rows of gate/up, SiLU(gate)*up -> act        (waits all SMs)
-//   down    every SM: rows of down + residual -> h0                         (waits all SMs)
+//   o_proj  every SM: rows of o_proj + residual -> h1                    (waits 8 groups)
+//   gate/up every SM: RMSNorm, rows of gate/up, SiLU(gate)*up -> act     (waits all o rows)
+//   down    every SM: rows of down + residual -> h0                      (waits all of act)
 // then the final RMSNorm, lm_head rows (fp16 weights, fp32 logits) and a last-arriver argmax.
+// Which SM computes a chunk changes from run to run; what it computes does not (every chunk is
+// reduced inside one block in a fixed order), so results stay bit-identical.
 //
 // Arithmetic is the production W4A8 (sparse_int4_ext_wave64_direct.cu): int4 weights with an
 // fp16 scale per 128 inputs, offset binary (n - 8); activations quantized to int8 per 64 inputs
 // with s = max|x| / 127; sum((n - 8) q) = dp4a(n, q) - 8 sum(q).  RMSNorm, RoPE, residual adds
 // and SiLU(gate)*up round where the Hugging Face fp16 graph rounds.
 //
-// Hand-offs: arrival counters on separate 128-byte lines, released with a fence + atomic after a
-// consumer barrier and acquired with ld.acquire by one thread followed by a consumer barrier;
-// hand-off data is read with ld.global.cg.  Counters only grow: a launch reads the generation
-// `gen` (advanced by the last block at the end) and waits for gen-relative targets, so nothing is
-// reset between launches.  Every sum is in a fixed order: replays are bit-identical.
+// Hand-offs: counters on separate 128-byte lines (rows done per phase, or arrivals), released
+// with a fence + atomic after a consumer barrier and acquired with ld.acquire by one thread
+// followed by a consumer barrier; hand-off data is read with ld.global.cg.  Counters only grow: a
+// launch reads the generation `gen` (advanced by the last block at the end) and waits for and
+// claims at gen-relative values, so nothing is reset between launches (a phase's claim counter
+// grows by its chunk count plus CLAIMS per claiming SM, the claims that find it exhausted).
 //
 // Deadlock freedom: grid = SM count, one block per SM (shared memory > half the SM), launched
 // cooperatively, so every block is resident; each block walks the acyclic phase graph in order.
@@ -63,13 +69,28 @@ constexpr int SMEM = OFF_BAR + 16 * RING;
 static_assert(SLOT % 128 == 0 && CH_D <= SLOT && CH_H <= SLOT, "slot size");
 static_assert(8 * 4 * PART * 4 <= UNION_BYTES && 14336 + 896 <= UNION_BYTES, "union size");
 
-enum { C_QKV = 0, C_ATT = 8, C_AO = 16, C_HMID, C_ACT, C_H, C_HEAD, C_GEN, NCTR };
+// weight stream: [layer][group][96] QKV chunks, [layer][512] o, [layer][3584] gate/up, [layer][2048]
+// down, [vocab / 2] head
+constexpr int N_QKV = 96, N_O = 512, N_GU = 3584, N_D = 2048;
+constexpr size_t W_QKV = 0;
+constexpr size_t W_O = W_QKV + static_cast<size_t>(NLAYER) * KVH * N_QKV * CH_A;
+constexpr size_t W_GU = W_O + static_cast<size_t>(NLAYER) * N_O * CH_A;
+constexpr size_t W_D = W_GU + static_cast<size_t>(NLAYER) * N_GU * CH_A;
+constexpr size_t W_H = W_D + static_cast<size_t>(NLAYER) * N_D * CH_D;
+constexpr int CLAIMS = 4;   // claims in flight per producer
+
+// counters: rows done (QKV per group, o, gate/up, down), attention arrivals per group, groups
+// done with attention, blocks done with the head, the generation, and one claim counter per
+// (layer, phase) and for the head
+enum { C_QKV = 0, C_ATT = 8, C_AO = 16, C_O, C_GU, C_D, C_HEAD, C_GEN, CL_H, CL_LAYER, NCTR = CL_LAYER + NLAYER * 11 };
 constexpr int CSTRIDE = 32;   // counters 128 bytes apart
+// MEGA_TRACE builds: per SM, globaltimer at 11 points per layer, the head's wait and end, and the
+// producer's slot-wait time per layer (the time HBM sat idle for this SM because the ring was full)
+constexpr int TR_EV = 11, TR_HEAD = NLAYER * TR_EV, TR_STALL = 400, TR_PEND = 440, TRACE_STRIDE = 448;
 
 struct Params {
-    const uint8_t* stream;     // every SM's weight stream
-    const int* sched_layer;    // [NLAYER][nsm][8]: qkv start,n  o start,n  gu start,n  d start,n (chunks)
-    const int* sched_sm;       // [nsm][8]: group, index in group, head start, head n, offset lo, hi
+    const uint8_t* stream;     // the weight chunks at W_QKV, W_O, W_GU, W_D, W_H
+    const int* sched_sm;       // [nsm][8]: group, index in group
     const half* embed;         // [vocab][4096]
     const half* norm1;         // [NLAYER][4096]
     const half* norm2;         // [NLAYER][4096]
@@ -94,9 +115,26 @@ struct Params {
     long long* pos_out;        // greedy: position + 1
     int nsm, vocab, capacity, gsize, write_logits;
     float eps;
+    unsigned long long* trace;   // [nsm][TRACE_STRIDE] in MEGA_TRACE builds
 };
 
 // ---- primitives ---------------------------------------------------------------------------
+__device__ __forceinline__ unsigned long long gtime() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+#ifdef MEGA_TRACE
+#define TRACE(slot)                                                                               \
+    do {                                                                                          \
+        if (t == 0) p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + (slot)] = gtime();           \
+    } while (0)
+#else
+#define TRACE(slot) \
+    do {            \
+    } while (0)
+#endif
+
 __device__ __forceinline__ unsigned saddr(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
@@ -315,13 +353,22 @@ __device__ __forceinline__ void reduce2(float v0, float v1, float* red, int warp
 }
 
 // ---- the consumer's view of the ring --------------------------------------------------------
+// meta[slot] holds the slot's chunk index within its phase, or -1 for the end of the phase.
 struct Cursor {
     unsigned c;
     int par;
 };
-__device__ __forceinline__ const uint8_t* take(uint8_t* ring, uint64_t* full, const Cursor& cur) {
+// the next slot and its chunk index; an end-of-phase slot is freed here
+__device__ __forceinline__ const uint8_t* next_chunk(uint8_t* ring, uint64_t* full, uint64_t* empty, const int* meta,
+                                                    Cursor& cur, int lane, int& id) {
     const unsigned slot = cur.c % RING;
     mbar_wait(&full[slot], (cur.c / RING) & 1);
+    id = meta[slot];
+    if (id < 0) {
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&empty[slot]);
+        ++cur.c;
+    }
     return ring + slot * SLOT;
 }
 __device__ __forceinline__ void give_back(uint64_t* empty, const Cursor& cur, int lane) {
@@ -344,9 +391,8 @@ __device__ __forceinline__ float finish(float* red, Cursor& cur, int warp, int l
 }
 
 // 8 rows x 4096: thread t reads 8 bytes of every row at 8 t (K [16 t, 16 t + 16))
-__device__ __forceinline__ float chunk_a(uint8_t* ring, uint64_t* full, uint64_t* empty, Cursor& cur, const Act16& a,
-                                         float* red, int t, int warp, int lane) {
-    const uint8_t* s = take(ring, full, cur);
+__device__ __forceinline__ float chunk_a(const uint8_t* s, uint64_t* empty, Cursor& cur, const Act16& a, float* red,
+                                         int t, int warp, int lane) {
     uint2 w[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) w[j] = *reinterpret_cast<const uint2*>(s + j * 2048 + 8 * t);
@@ -361,9 +407,8 @@ __device__ __forceinline__ float chunk_a(uint8_t* ring, uint64_t* full, uint64_t
 }
 
 // 2 rows x 14336: thread t, unit u = t + 256 j at byte 8 u
-__device__ __forceinline__ float chunk_d(uint8_t* ring, uint64_t* full, uint64_t* empty, Cursor& cur, const Act16 (&a)[7],
-                                         float* red, int t, int warp, int lane) {
-    const uint8_t* s = take(ring, full, cur);
+__device__ __forceinline__ float chunk_d(const uint8_t* s, uint64_t* empty, Cursor& cur, const Act16 (&a)[7], float* red,
+                                         int t, int warp, int lane) {
     uint2 w[7];
     half sc[7];
 #pragma unroll
@@ -385,9 +430,8 @@ __device__ __forceinline__ float chunk_d(uint8_t* ring, uint64_t* full, uint64_t
 }
 
 // 2 rows x 4096 fp16: thread t, unit u = t + 256 j (8 values) at byte 16 u; row j / 2
-__device__ __forceinline__ float chunk_h(uint8_t* ring, uint64_t* full, uint64_t* empty, Cursor& cur, const float (&x)[16],
-                                         float* red, int t, int warp, int lane) {
-    const uint8_t* s = take(ring, full, cur);
+__device__ __forceinline__ float chunk_h(const uint8_t* s, uint64_t* empty, Cursor& cur, const float (&x)[16], float* red,
+                                         int t, int warp, int lane) {
     uint4 w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) w[j] = *reinterpret_cast<const uint4*>(s + 16 * (t + 256 * j));
@@ -403,22 +447,60 @@ __device__ __forceinline__ float chunk_h(uint8_t* ring, uint64_t* full, uint64_t
     return finish<2>(red, cur, warp, lane);
 }
 
+// every consumer's chunks of this phase are published by one addition of their count
+__device__ __forceinline__ void arrive_add(unsigned* p, int n) {
+    cbar();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        atomicAdd(p, static_cast<unsigned>(n));
+    }
+}
+
 // ---- producer ------------------------------------------------------------------------------
-__device__ __forceinline__ void produce(const Params& p, int sm, uint8_t* ring, uint64_t* full, uint64_t* empty, int lane) {
-    const int* ss = p.sched_sm + sm * 8;
-    const uint8_t* src = p.stream + (static_cast<size_t>(static_cast<unsigned>(ss[4])) |
-                                     (static_cast<size_t>(static_cast<unsigned>(ss[5])) << 32));
+#if __CUDA_ARCH__ >= 900
+#define MEGA_BCAST(v) (v)
+#else
+#define MEGA_BCAST(v) __shfl_sync(0xffffffffu, (v), 0)
+#endif
+// take the claim made CLAIMS claims ago; past the phase's end, stop (the CLAIMS claims in flight
+// all lie past it too, since one thread's claims on one counter only grow); else claim again
+#define MEGA_CLAIM(q)                                                                          \
+    {                                                                                          \
+        const unsigned idx = MEGA_BCAST(q) - base;                                             \
+        if (idx >= total) break;                                                               \
+        if (lane == 0) q = atomicAdd(counter, 1u);                                             \
+        issue(src0 + static_cast<size_t>(idx) * bytes, bytes, static_cast<int>(idx));          \
+    }
+
+__device__ __forceinline__ void produce(const Params& p, int sm, unsigned gen, uint8_t* ring, uint64_t* full,
+                                        uint64_t* empty, int* meta, int lane) {
 #if __CUDA_ARCH__ >= 900
     if (lane != 0) return;
     uint64_t policy;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
 #endif
+    const int g = p.sched_sm[sm * 8];
+    const unsigned nsm = p.nsm, S = p.gsize;
     unsigned c = 0;
-    auto issue = [&](unsigned bytes) {
+    unsigned long long stall = 0;   // MEGA_TRACE: time this layer's copies waited for a free slot
+    auto acquire = [&]() {
         const unsigned slot = c % RING, k = c / RING;
-        if (k > 0) mbar_wait(&empty[slot], (k - 1) & 1);
+        if (k > 0) {
+#ifdef MEGA_TRACE
+            const unsigned long long t0 = gtime();
+            mbar_wait(&empty[slot], (k - 1) & 1);
+            stall += gtime() - t0;
+#else
+            mbar_wait(&empty[slot], (k - 1) & 1);
+#endif
+        }
+        return slot;
+    };
+    auto issue = [&](const uint8_t* src, unsigned bytes, int id) {
+        const unsigned slot = acquire();
         uint8_t* dst = ring + slot * SLOT;
 #if __CUDA_ARCH__ >= 900
+        meta[slot] = id;   // published by the arrive below (release)
         asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.expect_tx.shared.b64 st, [%0], %1;\n\t}" ::"r"(saddr(&full[slot])),
                      "r"(bytes)
                      : "memory");
@@ -431,17 +513,64 @@ __device__ __forceinline__ void produce(const Params& p, int sm, uint8_t* ring, 
         for (unsigned off = lane * 16; off < bytes; off += 512)
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(saddr(dst) + off), "l"(src + off) : "memory");
         asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(saddr(&full[slot])) : "memory");
+        if (lane == 0) {   // the 33rd arrival publishes the index
+            meta[slot] = id;
+            mbar_arrive(&full[slot]);
+        }
 #endif
-        src += bytes;
         ++c;
     };
+    auto marker = [&]() {
+        const unsigned slot = acquire();
+#if __CUDA_ARCH__ >= 900
+        meta[slot] = -1;
+        mbar_arrive(&full[slot]);
+#else
+        if (lane == 0) {
+            meta[slot] = -1;
+            mbar_arrive(&full[slot]);
+        }
+        mbar_arrive(&full[slot]);
+#endif
+        ++c;
+    };
+    auto phase = [&](unsigned* counter, unsigned members, unsigned total, const uint8_t* src0, unsigned bytes) {
+        const unsigned base = gen * (total + members * CLAIMS);
+        unsigned q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        if (lane == 0) {
+            q0 = atomicAdd(counter, 1u);
+            q1 = atomicAdd(counter, 1u);
+            q2 = atomicAdd(counter, 1u);
+            q3 = atomicAdd(counter, 1u);
+        }
+        for (;;) {
+            MEGA_CLAIM(q0)
+            MEGA_CLAIM(q1)
+            MEGA_CLAIM(q2)
+            MEGA_CLAIM(q3)
+        }
+        marker();
+    };
+    static_assert(CLAIMS == 4, "phase() keeps four claims in flight");
     for (int l = 0; l < NLAYER; ++l) {
-        const int* sl = p.sched_layer + (static_cast<size_t>(l) * p.nsm + sm) * 8;
-        const int na = sl[1] + sl[3] + sl[5];
-        for (int i = 0; i < na; ++i) issue(CH_A);
-        for (int i = 0; i < sl[7]; ++i) issue(CH_D);
+        unsigned* cl = p.ctr + (CL_LAYER + l * 11) * CSTRIDE;
+        if (g >= 0)
+            phase(cl + g * CSTRIDE, S, N_QKV, p.stream + W_QKV + (static_cast<size_t>(l) * KVH + g) * N_QKV * CH_A, CH_A);
+        phase(cl + 8 * CSTRIDE, nsm, N_O, p.stream + W_O + static_cast<size_t>(l) * N_O * CH_A, CH_A);
+        phase(cl + 9 * CSTRIDE, nsm, N_GU, p.stream + W_GU + static_cast<size_t>(l) * N_GU * CH_A, CH_A);
+        phase(cl + 10 * CSTRIDE, nsm, N_D, p.stream + W_D + static_cast<size_t>(l) * N_D * CH_D, CH_D);
+#ifdef MEGA_TRACE
+        if (lane == 0) p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_STALL + l] = stall;
+        stall = 0;
+#endif
     }
-    for (int i = 0; i < ss[3]; ++i) issue(CH_H);
+    phase(p.ctr + CL_H * CSTRIDE, nsm, p.vocab / 2, p.stream + W_H, CH_H);
+#ifdef MEGA_TRACE
+    if (lane == 0) {
+        p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_STALL + NLAYER] = stall;
+        p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_PEND] = gtime();
+    }
+#endif
 }
 
 // ---- the step -------------------------------------------------------------------------------
@@ -452,6 +581,7 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
     float* red = reinterpret_cast<float*>(smem + OFF_RED);
     float* fmisc = reinterpret_cast<float*>(smem + OFF_MISC);
     int* imisc = reinterpret_cast<int*>(smem + OFF_MISC);
+    int* meta = imisc + 40;   // [RING]
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + OFF_BAR);
     uint64_t* empty = full + RING;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, sm = blockIdx.x;
@@ -459,9 +589,9 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
 
     if (t == 0) {
 #if __CUDA_ARCH__ >= 900
-        constexpr unsigned full_count = 1;   // the producer's arrive.expect_tx
+        constexpr unsigned full_count = 1;   // the producer's arrive (with the copy's bytes, if any)
 #else
-        constexpr unsigned full_count = 32;  // one cp.async arrival per producer lane
+        constexpr unsigned full_count = 33;  // one cp.async arrival per producer lane + lane 0's
 #endif
         for (int i = 0; i < RING; ++i) {
             mbar_init(&full[i], full_count);
@@ -475,21 +605,33 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
         imisc[34] = static_cast<int>(p.token_in[0]);
     }
     __syncthreads();
+    const unsigned gen = static_cast<unsigned>(imisc[32]);
     if (warp == 8) {
-        produce(p, sm, ring, full, empty, lane);
+        produce(p, sm, gen, ring, full, empty, meta, lane);
         return;
     }
 
     const int* ss = p.sched_sm + sm * 8;
-    const int g = ss[0], gs = ss[1], S = p.gsize, nsm = p.nsm, cap = p.capacity;
-    const unsigned gen = static_cast<unsigned>(imisc[32]);
+    const int g = ss[0], gs = ss[1], S = p.gsize, cap = p.capacity;
     const int pos = imisc[33], token = imisc[34], ctx = pos + 1;
     const int nsplit = min(S, (ctx + 31) / 32);
     float* ssum = fmisc;   // 8 floats for block sums
     Cursor cur{0u, 0};
+    // run body(slot bytes, chunk index) over this SM's chunks of the phase; returns their count
+    auto consume = [&](auto&& body) {
+        int n = 0;
+        for (;;) {
+            int id;
+            const uint8_t* s = next_chunk(ring, full, empty, meta, cur, lane, id);
+            if (id < 0) break;
+            body(s, id);
+            ++n;
+        }
+        return n;
+    };
 
     for (int l = 0; l < NLAYER; ++l) {
-        const int* sl = p.sched_layer + (static_cast<size_t>(l) * nsm + sm) * 8;
+        TRACE(l * TR_EV + 0);
         const half* hin = l == 0 ? p.embed + static_cast<size_t>(token) * HID : p.h0;
         const unsigned base = gen * NLAYER + l;
         half* kc = reinterpret_cast<half*>(p.kptr[l]);
@@ -506,12 +648,13 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
                     asm volatile("prefetch.global.L2 [%0];" ::"l"(row));
                 }
             }
-            if (l > 0) wait_all(ctr + C_H * CSTRIDE, base * nsm);
+            if (l > 0) wait_all(ctr + C_D * CSTRIDE, base * N_D);
+            TRACE(l * TR_EV + 1);
             const Act16 a = stage_a<true>(hin, p.norm1 + static_cast<size_t>(l) * HID, p.eps, ssum, t, warp, lane);
-            for (int i = 0; i < sl[1]; ++i) {
-                const float r = chunk_a(ring, full, empty, cur, a, red, t, warp, lane);
+            const int n = consume([&](const uint8_t* s, int ci) {
+                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
                 if (warp == 0) {
-                    const int ci = sl[0] + i, hb = ci >> 4;
+                    const int hb = ci >> 4;
                     const int d = 4 * (ci & 15) + ((lane & 7) >> 1) + 64 * (lane & 1);
                     const half rh = __float2half_rn(r);
                     half out = rh;
@@ -528,11 +671,13 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
                         else vc[(static_cast<size_t>(g) * cap + pos) * HD + d] = out;
                     }
                 }
-            }
-            arrive_all(ctr + (C_QKV + g) * CSTRIDE);
+            });
+            TRACE(l * TR_EV + 2);
+            arrive_add(ctr + (C_QKV + g) * CSTRIDE, n);
 
             if (attends) {
-                wait_all(ctr + (C_QKV + g) * CSTRIDE, (base + 1) * S);
+                wait_all(ctr + (C_QKV + g) * CSTRIDE, (base + 1) * N_QKV);
+                TRACE(l * TR_EV + 3);
                 float* att = reinterpret_cast<float*>(uni);
                 float q[4][4], m[4], sum[4], o[4][4];
 #pragma unroll
@@ -637,59 +782,67 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
                         atomicAdd(ctr + C_AO * CSTRIDE, 1u);
                     }
                 }
+                TRACE(l * TR_EV + 4);
             }
         }
 
         // ---- o_proj + residual -> h1 ----
         wait_all(ctr + C_AO * CSTRIDE, (base + 1) * KVH);
+        TRACE(l * TR_EV + 5);
         {
             const Act16 a = stage_a<false>(p.attn, nullptr, 0.f, ssum, t, warp, lane);
-            for (int i = 0; i < sl[3]; ++i) {
-                const float r = chunk_a(ring, full, empty, cur, a, red, t, warp, lane);
+            const int n = consume([&](const uint8_t* s, int ci) {
+                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
                 if (warp == 0 && lane < 8) {
-                    const int row = 8 * (sl[2] + i) + lane;
+                    const int row = 8 * ci + lane;
                     p.h1[row] = __hadd(ld_half_cg(hin + row), __float2half_rn(r));
                 }
-            }
+            });
+            TRACE(l * TR_EV + 6);
+            arrive_add(ctr + C_O * CSTRIDE, n);
         }
-        arrive_all(ctr + C_HMID * CSTRIDE);
 
         // ---- gate/up -> act ----
-        wait_all(ctr + C_HMID * CSTRIDE, (base + 1) * nsm);
+        wait_all(ctr + C_O * CSTRIDE, (base + 1) * N_O);
+        TRACE(l * TR_EV + 7);
         {
             const Act16 a = stage_a<true>(p.h1, p.norm2 + static_cast<size_t>(l) * HID, p.eps, ssum, t, warp, lane);
-            for (int i = 0; i < sl[5]; ++i) {
-                const float r = chunk_a(ring, full, empty, cur, a, red, t, warp, lane);
+            const int n = consume([&](const uint8_t* s, int ci) {
+                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
                 if (warp == 0) {
                     const float up = __shfl_down_sync(0xffffffffu, r, 4);
                     if (lane < 4) {
                         const float gt = __half2float(__float2half_rn(r));
                         const half silu = __float2half_rn(gt / (1.f + expf(-gt)));
-                        p.act[4 * (sl[4] + i) + lane] = __hmul(silu, __float2half_rn(up));
+                        p.act[4 * ci + lane] = __hmul(silu, __float2half_rn(up));
                     }
                 }
-            }
+            });
+            TRACE(l * TR_EV + 8);
+            arrive_add(ctr + C_GU * CSTRIDE, n);
         }
-        arrive_all(ctr + C_ACT * CSTRIDE);
 
         // ---- down + residual -> h0 ----
-        wait_all(ctr + C_ACT * CSTRIDE, (base + 1) * nsm);
+        wait_all(ctr + C_GU * CSTRIDE, (base + 1) * N_GU);
+        TRACE(l * TR_EV + 9);
         {
             Act16 a[7];
             stage_d(p.act, uni, reinterpret_cast<float*>(uni + 14336), a, t, warp, lane);
-            for (int i = 0; i < sl[7]; ++i) {
-                const float r = chunk_d(ring, full, empty, cur, a, red, t, warp, lane);
+            const int n = consume([&](const uint8_t* s, int ci) {
+                const float r = chunk_d(s, empty, cur, a, red, t, warp, lane);
                 if (warp == 0 && lane < 2) {
-                    const int row = 2 * (sl[6] + i) + lane;
+                    const int row = 2 * ci + lane;
                     p.h0[row] = __hadd(ld_half_cg(p.h1 + row), __float2half_rn(r));
                 }
-            }
+            });
+            TRACE(l * TR_EV + 10);
+            arrive_add(ctr + C_D * CSTRIDE, n);
         }
-        arrive_all(ctr + C_H * CSTRIDE);
     }
 
     // ---- final RMSNorm + lm_head + argmax ----
-    wait_all(ctr + C_H * CSTRIDE, (gen * NLAYER + NLAYER) * nsm);
+    wait_all(ctr + C_D * CSTRIDE, (gen * NLAYER + NLAYER) * N_D);
+    TRACE(TR_HEAD);
     float x[16];
     {
         unpack8(__ldcg(reinterpret_cast<const uint4*>(p.h0 + 8 * t)), x);
@@ -710,17 +863,17 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
     }
     float best = -INFINITY;
     int besti = 0x7fffffff;
-    for (int i = 0; i < ss[3]; ++i) {
-        const float r = chunk_h(ring, full, empty, cur, x, red, t, warp, lane);
+    consume([&](const uint8_t* s, int ci) {
+        const float r = chunk_h(s, empty, cur, x, red, t, warp, lane);
         if (warp == 0 && lane < 2) {
-            const int row = 2 * (ss[2] + i) + lane;
+            const int row = 2 * ci + lane;
             if (p.write_logits) p.logits[row] = r;
-            if (r > best) {
+            if (r > best || (r == best && row < besti)) {
                 best = r;
                 besti = row;
             }
         }
-    }
+    });
     if (warp == 0) {
         const float ob = __shfl_xor_sync(0xffffffffu, best, 1);
         const int oi = __shfl_xor_sync(0xffffffffu, besti, 1);
@@ -733,15 +886,16 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
             p.argidx[sm] = besti;
         }
     }
+    TRACE(TR_HEAD + 1);
     cbar();
     if (t == 0) {
         __threadfence();
         const unsigned old = atomicAdd(ctr + C_HEAD * CSTRIDE, 1u);
-        if (old == static_cast<unsigned>(nsm - 1)) {   // the last block: argmax, next position, next generation
+        if (old == static_cast<unsigned>(p.nsm - 1)) {   // the last block: argmax, next position, next generation
             __threadfence();
             float bv = -INFINITY;
             int bi = 0x7fffffff;
-            for (int s = 0; s < nsm; ++s) {
+            for (int s = 0; s < p.nsm; ++s) {
                 const float v = __ldcg(p.argval + s);
                 const int i = __ldcg(p.argidx + s);
                 if (v > bv || (v == bv && i < bi)) {
@@ -778,19 +932,24 @@ int64_t mega_ring() { return RING; }
 int64_t mega_counters() { return NCTR * CSTRIDE; }
 int64_t mega_part_floats() { return static_cast<int64_t>(KVH) * MAXG * QPG * PART; }
 int64_t mega_max_group() { return MAXG; }
+// byte offsets of the five chunk arrays in the weight stream, and its total size for `vocab`
+std::vector<int64_t> mega_layout(int64_t vocab) {
+    return {static_cast<int64_t>(W_QKV), static_cast<int64_t>(W_O), static_cast<int64_t>(W_GU),
+            static_cast<int64_t>(W_D), static_cast<int64_t>(W_H), static_cast<int64_t>(W_H) + vocab / 2 * CH_H};
+}
 
 // One decode step.  token_out/pos_out empty: logits only (token and position unchanged).
-void mega_step(torch::Tensor stream, torch::Tensor sched_layer, torch::Tensor sched_sm, torch::Tensor embed,
+void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed,
                torch::Tensor norm1, torch::Tensor norm2, torch::Tensor normf, torch::Tensor cosv, torch::Tensor sinv,
                torch::Tensor kptr, torch::Tensor vptr, torch::Tensor h0, torch::Tensor h1, torch::Tensor qbuf,
                torch::Tensor attn, torch::Tensor act, torch::Tensor part, torch::Tensor logits, torch::Tensor argval,
                torch::Tensor argidx, torch::Tensor ctr, torch::Tensor token_in, torch::Tensor pos_in,
-               torch::Tensor token_out, torch::Tensor pos_out, int64_t gsize, int64_t capacity, double eps,
+               torch::Tensor token_out, torch::Tensor pos_out, torch::Tensor trace, int64_t gsize, int64_t capacity,
+               double eps,
                bool write_logits) {
     const int nsm = static_cast<int>(sched_sm.size(0));
     const int vocab = static_cast<int>(embed.size(0));
-    check(stream, at::kByte, -1, "stream");
-    check(sched_layer, at::kInt, static_cast<int64_t>(NLAYER) * nsm * 8, "sched_layer");
+    check(stream, at::kByte, mega_layout(vocab)[5], "stream");
     check(sched_sm, at::kInt, static_cast<int64_t>(nsm) * 8, "sched_sm");
     check(embed, at::kHalf, static_cast<int64_t>(vocab) * HID, "embed");
     check(norm1, at::kHalf, static_cast<int64_t>(NLAYER) * HID, "norm1");
@@ -834,7 +993,6 @@ void mega_step(torch::Tensor stream, torch::Tensor sched_layer, torch::Tensor sc
 
     Params p;
     p.stream = ptr<uint8_t>(stream);
-    p.sched_layer = ptr<int>(sched_layer);
     p.sched_sm = ptr<int>(sched_sm);
     p.embed = ptr<half>(embed);
     p.norm1 = ptr<half>(norm1);
@@ -864,6 +1022,12 @@ void mega_step(torch::Tensor stream, torch::Tensor sched_layer, torch::Tensor sc
     p.gsize = static_cast<int>(gsize);
     p.write_logits = write_logits ? 1 : 0;
     p.eps = static_cast<float>(eps);
+#ifdef MEGA_TRACE
+    check(trace, at::kLong, static_cast<int64_t>(nsm) * TRACE_STRIDE, "trace");
+    p.trace = ptr<unsigned long long>(trace);
+#else
+    p.trace = nullptr;
+#endif
 
     cudaLaunchConfig_t config = {};
     config.gridDim = dim3(nsm);
@@ -885,4 +1049,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mega_counters", &mega_counters);
     m.def("mega_part_floats", &mega_part_floats);
     m.def("mega_max_group", &mega_max_group);
+    m.def("mega_layout", &mega_layout);
 }
