@@ -62,6 +62,8 @@ class Decode:
         self.token = torch.ones((1, 1), device=model.device, dtype=torch.long)
         # fused decode: one kernel picks the token and advances the position
         self.advance = getattr(model, "_leankv_greedy_advance", None)
+        # decode_mega.cu: the whole step, token and position included, in one launch
+        self.mega = getattr(model, "_leankv_mega_greedy", None)
 
     def logits(self, ids, positions):
         return self.model(ids, position_ids=positions.view(1, -1), cache_position=positions,
@@ -83,6 +85,8 @@ class Decode:
         return graph
 
     def greedy(self):
+        if self.mega is not None:
+            return self.mega(self.token, self.pos, self.cache)
         if self.advance is None:
             return self.reference_greedy()
         hidden = self.model.model(self.token, position_ids=self.pos.view(1, -1), cache_position=self.pos,
@@ -182,13 +186,18 @@ def main():
                         help="int4 modes: attention inside the QKV launch (qkv_attend)")
     parser.add_argument("--head", choices=["fp16", "int8"],
                         help="int4 modes: lm_head on decode_head_gemv.cu with the final RMSNorm fused in")
+    parser.add_argument("--mega", action="store_true",
+                        help="int4 mode: the whole decode step as one decode_mega.cu launch (any sm_80+ GPU)")
     args = parser.parse_args()
     if args.windows < 0 or args.repeats < 1 or args.attention_splits < 1:
         parser.error("windows must be nonnegative, repeats and attention splits positive")
     if args.head and args.int4_head:
         parser.error("--head and --int4-head both replace lm_head")
+    if args.mega and (set(args.modes) - {"fp16", "int4"} or args.head or args.int4_head or args.stream_layers
+                      or args.fused_attention or args.attention_splits != 1):
+        parser.error("--mega replaces every int4 decode kernel; use it alone with --modes int4")
     gpu = torch.cuda.get_device_properties(0)
-    if not torch.version.hip or "gfx950" not in gpu.gcnArchName:
+    if not args.mega and (not torch.version.hip or "gfx950" not in gpu.gcnArchName):
         raise RuntimeError("The MI350X comparison requires a gfx950 ROCm device")
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
     dataset = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
@@ -200,15 +209,18 @@ def main():
          transformers=transformers_version, capacity=CAPACITY, steps=STEPS, prompts=PROMPTS,
          repeats=args.repeats, modes=args.modes, split="validation", corpus_tokens=len(ids), windows=len(starts),
          attention_splits=args.attention_splits, fused_attention=args.fused_attention, stream_layers=args.stream_layers,
-         head=args.head or ("int4" if args.int4_head else "stock"),
+         mega=args.mega, head=args.head or ("int4" if args.int4_head else "stock"),
          token_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
-    ext = load_ext("sparse_int4_ext_wave64_direct", 64)
+    ext = None if args.mega else load_ext("sparse_int4_ext_wave64_direct", 64)
     rowskip = load_ext("sparse_int4_rowskip") if any(MODES[m][0] == "rowskip" for m in args.modes) else None
     runs = {}
     for mode in args.modes:
         model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.float16,
                                                      attn_implementation="sdpa").to("cuda").eval()
-        if mode != "fp16":
+        if mode != "fp16" and args.mega:
+            from mistral_mega import install_mega
+            install_mega(model, CAPACITY)
+        elif mode != "fp16":
             data = thresholds(mode, model.config.num_hidden_layers)
             install_int4(model, ext, lambda i, kind: data.get(f"{i}_{kind}", 0.), 64, True,
                          mlp_ext=rowskip if MODES[mode][0] == "rowskip" else None, head=args.int4_head)
