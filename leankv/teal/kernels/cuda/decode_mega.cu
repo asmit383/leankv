@@ -1,39 +1,44 @@
 // decode_mega.cu -- one Mistral-7B decode step (32 layers, final norm, lm_head, argmax) in one
 // persistent launch, batch 1, W4A8.  Design and budget: docs/b300-1400.md.
 //
-// One block per SM, 9 warps.  Warp 8 is the producer: it claims a phase's weight chunks from a
-// shared counter (several claims in flight), copies each claimed chunk into a ring of RING
-// shared-memory slots (one mbarrier per slot, the chunk's index beside it) and never waits on an
-// activation; when a phase's counter runs out it queues an end-of-phase marker and moves on to the
-// next phase.  So an SM that streams faster takes more chunks, and every phase ends within about
-// one chunk of its last byte on every SM.  On sm_90+ a slot is one TMA bulk copy; on sm_80/86 the
-// warp issues 16-byte cp.async and arrives with cp.async.mbarrier.arrive, so the same kernel runs
-// on an RTX 3090 for correctness.  Warps 0-7 are the consumers: they wait for a slot, take the
-// weights into registers, free the slot and compute.  A hand-off wait never stops the weight
-// stream; only a full ring does.
+// One block per SM: CWARPS consumer warps and one producer warp.  The producer claims a phase's
+// weight chunks from a shared counter (several claims in flight) and copies each claimed chunk
+// into a ring of RING shared-memory slots, one mbarrier pair per slot, the slot's tag beside it:
+// (phase, chunk index).  It never waits on an activation and moves straight on to the next phase
+// when a phase's counter runs out, so an SM that streams faster takes more chunks and every phase
+// ends within about one chunk of its last byte on every SM.  On sm_90+ a slot is one TMA bulk copy;
+// on sm_80/86 the warp issues 16-byte cp.async and arrives with cp.async.mbarrier.arrive, so the
+// same kernel runs on an RTX 3090 for correctness.
+//
+// Consumer warp w takes slots w, w + CWARPS, w + 2 CWARPS, ... of the ring's sequence and does a
+// whole chunk alone: all its rows, reduced inside the warp, written by lane 0.  A slot tagged with
+// a later phase ends the warp's current phase (the slot stays for that phase).  One warp per chunk
+// keeps the per-chunk synchronisation (one mbarrier wait, one arrival, one warp reduction) small
+// next to the chunk's arithmetic; a hand-off wait never stops the weight stream, only a full ring.
 //
 // Per layer (8 SM groups, one per KV head; spare SMs when the SM count is not a multiple of 8):
-//   QKV     group g: the 768 rows of KV head g (4 q heads, k, v), RMSNorm, RoPE, new K/V row
-//   attn    group g: positions split over the first n_split SMs of the group; the last to
-//           arrive combines the partials and publishes 512 attention outputs
+//   QKV     group g: the 768 rows of KV head g (4 q heads, k, v) after RMSNorm, written raw
+//   attn    group g: positions split over the first n_split SMs of the group, RoPE applied as q
+//           and the new k are read; the split holding the current position writes its K/V row;
+//           the last split to arrive combines the partials and publishes 512 attention outputs
 //   o_proj  every SM: rows of o_proj + residual -> h1                    (waits 8 groups)
-//   gate/up every SM: RMSNorm, rows of gate/up, SiLU(gate)*up -> act     (waits all o rows)
-//   down    every SM: rows of down + residual -> h0                      (waits all of act)
+//   gate/up every SM: RMSNorm, rows of gate and up, SiLU(gate)*up -> act (waits all o rows)
+//   down    every SM: rows of down + residual -> h0                       (waits all of act)
 // then the final RMSNorm, lm_head rows (fp16 weights, fp32 logits) and a last-arriver argmax.
-// Which SM computes a chunk changes from run to run; what it computes does not (every chunk is
-// reduced inside one block in a fixed order), so results stay bit-identical.
+// Which SM computes a chunk changes from run to run; what it computes does not (a chunk is
+// reduced inside one warp in a fixed order), so results stay bit-identical.
 //
 // Arithmetic is the production W4A8 (sparse_int4_ext_wave64_direct.cu): int4 weights with an
 // fp16 scale per 128 inputs, offset binary (n - 8); activations quantized to int8 per 64 inputs
 // with s = max|x| / 127; sum((n - 8) q) = dp4a(n, q) - 8 sum(q).  RMSNorm, RoPE, residual adds
 // and SiLU(gate)*up round where the Hugging Face fp16 graph rounds.
 //
-// Hand-offs: counters on separate 128-byte lines (rows done per phase, or arrivals), released
-// with a fence + atomic after a consumer barrier and acquired with ld.acquire by one thread
-// followed by a consumer barrier; hand-off data is read with ld.global.cg.  Counters only grow: a
-// launch reads the generation `gen` (advanced by the last block at the end) and waits for and
-// claims at gen-relative values, so nothing is reset between launches (a phase's claim counter
-// grows by its chunk count plus CLAIMS per claiming SM, the claims that find it exhausted).
+// Hand-offs: counters on separate 128-byte lines count the chunks done per phase (or arrivals);
+// a warp publishes its chunks with one release add by lane 0, the only lane that stores them; a
+// wait is an ld.acquire poll by one thread and a consumer barrier; hand-off data is read with
+// ld.global.cg.  The done counters only grow: a launch reads the generation `gen` (advanced by the
+// last block at the end) and waits for gen-relative values.  The claim counters start from 0:
+// block 0 resets a layer's two layers later, when no claim on it can still be in flight.
 //
 // Deadlock freedom: grid = SM count, one block per SM (shared memory > half the SM), launched
 // cooperatively, so every block is resident; each block walks the acyclic phase graph in order.
@@ -45,29 +50,44 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace {
 
-constexpr int HID = 4096, FF = 14336, NLAYER = 32, KVH = 8, HD = 128, QPG = 4;
-constexpr int CTHREADS = 256, THREADS = 288;
+constexpr int HID = 4096, FF = 14336, NLAYER = 32, KVH = 8, HD = 128, QPG = 4, GROUP_ROWS = 768;
+#ifndef MEGA_CWARPS
+#define MEGA_CWARPS 8
+#endif
+constexpr int CWARPS = MEGA_CWARPS, CTHREADS = 32 * CWARPS, THREADS = CTHREADS + 32;
+static_assert(CWARPS % 4 == 0 && CWARPS <= 16, "4, 8, 12 or 16 consumer warps");
+constexpr int AW = CWARPS < 8 ? CWARPS : 8;   // warps that attend
+// 16-value units of a 4096-wide vector per consumer thread (threads past unit 255 idle)
+constexpr int SU = CTHREADS >= 256 ? 1 : 256 / CTHREADS;
+static_assert(SU * CTHREADS >= 256, "staging covers 4096 values");
 // chunk = one ring slot's content
-constexpr int CH_A = 16896;   // 8 rows x 4096 int4 (16384 B) + scales [32 groups][8 rows] fp16 (512 B)
+constexpr int CH_A = 16896;   // 8 rows x 4096 int4 (16384 B) + scales [8 rows][32] fp16 (512 B, order below)
 constexpr int CH_D = 14784;   // 2 rows x 14336 int4 (14336 B) + scales [2 rows][112 groups] fp16 (448 B)
 constexpr int CH_H = 16384;   // 2 rows x 4096 fp16
 constexpr int SLOT = 16896;
 #ifndef RING
 #define RING 11
 #endif
+// a warp that has finished a phase holds its next slot (tagged with a later phase) until every
+// warp is done; with RING <= CWARPS those held slots could fill the ring and stop the rest
+static_assert(RING > CWARPS, "the ring must be deeper than the consumer warp count");
 constexpr int MAXG = 32;          // most SMs per group
 constexpr int PART = HD + 2;      // one head's attention partial: acc[128], max, sum
-constexpr int UNION_BYTES = 16896;   // down staging (14336 + 896 B) or attention scratch (16640 B)
+// staging: int8 activations xq (<= 14336 B) at 0 and their scales xs (<= 896 B) at 14336, or the
+// head's normed input (8 KB fp16) at 0; the phase's residual (8 KB) at RES_OFF; or the attention
+// scratch (16640 B) at 0
+constexpr int UNION_BYTES = 24576, RES_OFF = 16384;
 constexpr int OFF_U = RING * SLOT;
-constexpr int OFF_RED = OFF_U + UNION_BYTES;   // 2 x 8 warps x 8 rows floats
-constexpr int OFF_MISC = OFF_RED + 512;        // 64 words
-constexpr int OFF_BAR = OFF_MISC + 256;        // full[RING], empty[RING]
+constexpr int OFF_MISC = OFF_U + UNION_BYTES;   // 128 words
+constexpr int OFF_BAR = OFF_MISC + 512;         // full[RING], empty[RING]
 constexpr int SMEM = OFF_BAR + 16 * RING;
 static_assert(SLOT % 128 == 0 && CH_D <= SLOT && CH_H <= SLOT, "slot size");
-static_assert(8 * 4 * PART * 4 <= UNION_BYTES && 14336 + 896 <= UNION_BYTES, "union size");
+static_assert(8 * 4 * PART * 4 <= UNION_BYTES && 14336 + 896 <= RES_OFF && RES_OFF + 2 * HID <= UNION_BYTES, "union");
+static_assert(RING <= 24, "slot tags");
 
 // weight stream: [layer][group][96] QKV chunks, [layer][512] o, [layer][3584] gate/up, [layer][2048]
 // down, [vocab / 2] head
@@ -78,15 +98,20 @@ constexpr size_t W_GU = W_O + static_cast<size_t>(NLAYER) * N_O * CH_A;
 constexpr size_t W_D = W_GU + static_cast<size_t>(NLAYER) * N_GU * CH_A;
 constexpr size_t W_H = W_D + static_cast<size_t>(NLAYER) * N_D * CH_D;
 constexpr int CLAIMS = 4;   // claims in flight per producer
+// slot tags: phase << 20 | chunk index; phase 4 l + kind (QKV, o, gate/up, down), the head, the end
+constexpr int TAG_SHIFT = 20, PH_HEAD = 4 * NLAYER, PH_END = PH_HEAD + 1;
 
-// counters: rows done (QKV per group, o, gate/up, down), attention arrivals per group, groups
+// counters: chunks done (QKV per group, o, gate/up, down), attention arrivals per group, groups
 // done with attention, blocks done with the head, the generation, and one claim counter per
 // (layer, phase) and for the head
 enum { C_QKV = 0, C_ATT = 8, C_AO = 16, C_O, C_GU, C_D, C_HEAD, C_GEN, CL_H, CL_LAYER, NCTR = CL_LAYER + NLAYER * 11 };
 constexpr int CSTRIDE = 32;   // counters 128 bytes apart
-// MEGA_TRACE builds: per SM, globaltimer at 11 points per layer, the head's wait and end, and the
-// producer's slot-wait time per layer (the time HBM sat idle for this SM because the ring was full)
-constexpr int TR_EV = 11, TR_HEAD = NLAYER * TR_EV, TR_STALL = 400, TR_PEND = 440, TRACE_STRIDE = 448;
+// MEGA_TRACE builds: per SM, globaltimer at 13 points per layer (11 phase points; 11: o released),
+// the head's wait and end, the producer's slot-wait time per layer [TR_STALL + l], and warp 0's
+// slot waits [TR_WAIT + kind] and compute time [TR_BUSY + kind] per phase kind (QKV, o, gate/up,
+// down, head)
+constexpr int TR_EV = 13, TR_HEAD = NLAYER * TR_EV, TR_STALL = 420, TR_PEND = 460, TR_WAIT = 461, TR_BUSY = 466,
+              TRACE_STRIDE = 480;
 
 struct Params {
     const uint8_t* stream;     // the weight chunks at W_QKV, W_O, W_GU, W_D, W_H
@@ -101,9 +126,9 @@ struct Params {
     const long long* vptr;
     half* h0;                  // [4096] layer input/output
     half* h1;                  // [4096] after attention
-    half* qbuf;                // [8][512] rotated q
+    half* qkv;                 // [8][768] QKV rows of each group, before RoPE
     half* attn;                // [4096] attention output
-    half* act;                 // [14336] SiLU(gate)*up
+    half* act;                 // [14336] SiLU(gate) * up
     float* part;               // [8][MAXG][4][PART]
     float* logits;             // [vocab]
     float* argval;             // [nsm]
@@ -138,27 +163,28 @@ __device__ __forceinline__ unsigned long long gtime() {
 __device__ __forceinline__ unsigned saddr(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
-__device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
+__device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, %0;" ::"n"(CTHREADS) : "memory"); }
 
 __device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
-// every consumer waits until *p reaches target: one thread polls, the barrier passes it on
+// every consumer waits until *p reaches target: one thread polls, the barrier passes it on.
+// MEGA_NOWAIT (diagnostic, wrong results): no waiting, so a step's time is its weight stream
+// and arithmetic alone.
 __device__ __forceinline__ void wait_all(const unsigned* p, unsigned target) {
+#ifndef MEGA_NOWAIT
     if (threadIdx.x == 0)
         while (static_cast<int>(ld_acquire(p) - target) < 0) {
         }
+#endif
     cbar();
 }
-// every consumer's writes so far are published by one arrival
-__device__ __forceinline__ void arrive_all(unsigned* p) {
-    cbar();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        atomicAdd(p, 1u);
-    }
+// this warp's chunks of the phase are published: lane 0 made every store of them
+__device__ __forceinline__ void warp_arrive(unsigned* p, unsigned n, int lane) {
+    __syncwarp();
+    if (lane == 0 && n) asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(n) : "memory");
 }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
@@ -183,47 +209,63 @@ __device__ __forceinline__ int dp4(unsigned w, unsigned x, int c) {
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(w), "r"(x), "r"(c));
     return d;
 }
-
-// 16 activations of one thread, int8, with their 64-value split's scale and 8 * sum(q)
-struct Act16 {
-    unsigned q[4];
-    float as;
-    int qs8;
-};
-
-// one 16-value unit: word i holds k [8i, 8i + 8): low nibbles k 8i..8i+3, high nibbles 8i+4..8i+7
-__device__ __forceinline__ int dot16(unsigned w0, unsigned w1, const Act16& a) {
-    int acc = dp4(w0 & 0x0F0F0F0Fu, a.q[0], 0);
-    acc = dp4((w0 >> 4) & 0x0F0F0F0Fu, a.q[1], acc);
-    acc = dp4(w1 & 0x0F0F0F0Fu, a.q[2], acc);
-    acc = dp4((w1 >> 4) & 0x0F0F0F0Fu, a.q[3], acc);
-    return acc - a.qs8;
+constexpr unsigned NIB = 0x0F0F0F0Fu, HIB = 0xF0F0F0F0u;
+// sum of 4 signed bytes x 4 words
+__device__ __forceinline__ int qsum(const uint4& q) {
+    int s = __dp4a(static_cast<int>(q.x), 0x01010101, 0);
+    s = __dp4a(static_cast<int>(q.y), 0x01010101, s);
+    s = __dp4a(static_cast<int>(q.z), 0x01010101, s);
+    return __dp4a(static_cast<int>(q.w), 0x01010101, s);
 }
 
-// the four lanes 4s..4s+3 hold one 64-value split; every lane of the warp must be here
-__device__ __forceinline__ Act16 quant16(const float (&y)[16]) {
+// one lane's activations for 4096-wide chunks: units i < 4 of 32 values, K [32 lane + 1024 i, + 32)
+struct ActA {
+    uint4 q[8];   // unit i: q[2 i] = K +0..15, q[2 i + 1] = K +16..31
+    float as[4];
+    int qs8[4];
+};
+
+// A word holds K [8i, 8i + 8): low nibbles K 8i..8i+3, high nibbles 8i+4..8i+7.  The high
+// nibbles are taken in place (16 n) and their sum shifted down once: exact.
+__device__ __forceinline__ int dot16(unsigned w0, unsigned w1, const uint4& x, int qs8) {
+    int lo = dp4(w0 & NIB, x.x, 0), hi = dp4(w0 & HIB, x.y, 0);
+    lo = dp4(w1 & NIB, x.z, lo);
+    hi = dp4(w1 & HIB, x.w, hi);
+    return lo + (hi >> 4) - qs8;
+}
+__device__ __forceinline__ int dot32(const uint4& w, const uint4& x0, const uint4& x1, int qs8) {
+    int lo = dp4(w.x & NIB, x0.x, 0), hi = dp4(w.x & HIB, x0.y, 0);
+    lo = dp4(w.y & NIB, x0.z, lo);
+    hi = dp4(w.y & HIB, x0.w, hi);
+    lo = dp4(w.z & NIB, x1.x, lo);
+    hi = dp4(w.z & HIB, x1.y, hi);
+    lo = dp4(w.w & NIB, x1.z, lo);
+    hi = dp4(w.w & HIB, x1.w, hi);
+    return lo + (hi >> 4) - qs8;
+}
+
+// 16 values of the four lanes 4s..4s+3, one 64-value split, to int8 (every lane of the warp
+// must be here); returns the words and the split's scale
+__device__ __forceinline__ uint4 quant16(const float (&y)[16], float& scale) {
     float m = 0.f;
 #pragma unroll
     for (int j = 0; j < 16; ++j) m = fmaxf(m, fabsf(y[j]));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-    Act16 a;
-    a.as = m / 127.f;
+    scale = m / 127.f;
     const float iv = m > 0.f ? 127.f / m : 0.f;
-    int s = 0;
+    unsigned q[4];
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         unsigned word = 0;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const int v = min(127, max(-127, __float2int_rn(y[4 * w + b] * iv)));
-            s += v;
             word |= static_cast<unsigned>(v & 0xFF) << (8 * b);
         }
-        a.q[w] = word;
+        q[w] = word;
     }
-    a.qs8 = 8 * s;
-    return a;
+    return make_uint4(q[0], q[1], q[2], q[3]);
 }
 
 __device__ __forceinline__ void unpack8(const uint4& r, float* x) {
@@ -232,25 +274,20 @@ __device__ __forceinline__ void unpack8(const uint4& r, float* x) {
     for (int j = 0; j < 8; ++j) x[j] = __half2float(h[j]);
 }
 
-// hand-off data written by other SMs in this launch: read at L2, never from a stale L1 line
-__device__ __forceinline__ half ld_half_cg(const half* p) {
-    return __ushort_as_half(__ldcg(reinterpret_cast<const unsigned short*>(p)));
-}
-
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
 
-// sum over the 256 consumer threads (ss: 8 floats of shared memory)
+// sum over the consumer threads (ss: CWARPS floats of shared memory)
 __device__ __forceinline__ float block_sum(float v, float* ss, int warp, int lane) {
     v = warp_sum(v);
     if (lane == 0) ss[warp] = v;
     cbar();
     float total = 0.f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) total += ss[w];
+    for (int w = 0; w < CWARPS; ++w) total += ss[w];
     return total;
 }
 
@@ -262,67 +299,85 @@ __device__ __forceinline__ float rms_apply(float x, float inv, half w) {
     return __half2float(__hmul(__float2half_rn(x * inv), w));
 }
 
-// ---- staging: a phase's input vector into this thread's int8 activations ------------------
-// K = 4096 phases: thread t owns K [16 t, 16 t + 16) in every chunk of the phase.
+// ---- staging: a phase's input vector into int8 activations --------------------------------
+// Unit u < 256 of 16 values, K [16 u, 16 u + 16), is quantized by thread u mod CTHREADS into
+// shared memory; then lane l of every warp takes K [32 l + 1024 i, + 32), i < 4 (the K a lane
+// reads in every 4096-wide chunk).
 template <bool NORM>
-__device__ __forceinline__ Act16 stage_a(const half* src, const half* nw, float eps, float* ss, int t, int warp, int lane) {
-    float x[16];
-    unpack8(__ldcg(reinterpret_cast<const uint4*>(src + 16 * t)), x);
-    unpack8(__ldcg(reinterpret_cast<const uint4*>(src + 16 * t + 8)), x + 8);
-    if (NORM) {
-        float s = 0.f;
+__device__ __forceinline__ void stage_a(const half* src, const half* nw, float eps, float* ss, uint8_t* xq, float* xs,
+                                        ActA& a, int t, int warp, int lane) {
+    float x[SU][16];
+    float s = 0.f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) s += x[j] * x[j];
-        const float inv = rms_inv(block_sum(s, ss, warp, lane), eps);
-        const uint4 w0 = __ldg(reinterpret_cast<const uint4*>(nw + 16 * t));
-        const uint4 w1 = __ldg(reinterpret_cast<const uint4*>(nw + 16 * t + 8));
-        const half* hw0 = reinterpret_cast<const half*>(&w0);
-        const half* hw1 = reinterpret_cast<const half*>(&w1);
+    for (int k = 0; k < SU; ++k) {
+        const int u = t + CTHREADS * k;
+        if (u < 256) {   // warp-uniform
+            unpack8(__ldcg(reinterpret_cast<const uint4*>(src + 16 * u)), x[k]);
+            unpack8(__ldcg(reinterpret_cast<const uint4*>(src + 16 * u + 8)), x[k] + 8);
+            if (NORM)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            x[j] = rms_apply(x[j], inv, hw0[j]);
-            x[j + 8] = rms_apply(x[j + 8], inv, hw1[j]);
+                for (int j = 0; j < 16; ++j) s += x[k][j] * x[k][j];
         }
     }
-    return quant16(x);
-}
-
-// down: 896 units of 16 over 14336; the chunk's unit u = t + 256 j (j < 7) is row u / 896,
-// K unit u % 896.  Staging quantizes units t + 256 j (j < 4) into shared memory first.
-__device__ __forceinline__ void stage_d(const half* act, uint8_t* xq, float* xs, Act16 (&a)[7], int t, int warp, int lane) {
+    if (NORM) {
+        const float inv = rms_inv(block_sum(s, ss, warp, lane), eps);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int u = t + 256 * j;
-        if (j < 3 || warp < 4) {   // u < 896, warp-uniform
-            float x[16];
-            unpack8(__ldcg(reinterpret_cast<const uint4*>(act + 16 * u)), x);
-            unpack8(__ldcg(reinterpret_cast<const uint4*>(act + 16 * u + 8)), x + 8);
-            const Act16 q = quant16(x);
-            *reinterpret_cast<uint4*>(xq + 16 * u) = make_uint4(q.q[0], q.q[1], q.q[2], q.q[3]);
-            if ((lane & 3) == 0) xs[u >> 2] = q.as;
+        for (int k = 0; k < SU; ++k) {
+            const int u = t + CTHREADS * k;
+            if (u < 256) {
+                const uint4 w0 = __ldg(reinterpret_cast<const uint4*>(nw + 16 * u));
+                const uint4 w1 = __ldg(reinterpret_cast<const uint4*>(nw + 16 * u + 8));
+                const half* hw0 = reinterpret_cast<const half*>(&w0);
+                const half* hw1 = reinterpret_cast<const half*>(&w1);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    x[k][j] = rms_apply(x[k][j], inv, hw0[j]);
+                    x[k][j + 8] = rms_apply(x[k][j + 8], inv, hw1[j]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < SU; ++k) {
+        const int u = t + CTHREADS * k;
+        if (u < 256) {
+            float scale;
+            *reinterpret_cast<uint4*>(xq + 16 * u) = quant16(x[k], scale);
+            if ((lane & 3) == 0) xs[u >> 2] = scale;
         }
     }
     cbar();
 #pragma unroll
-    for (int j = 0; j < 7; ++j) {
-        const int u = t + 256 * j, ku = u >= 896 ? u - 896 : u;
-        const uint4 q = *reinterpret_cast<const uint4*>(xq + 16 * ku);
-        a[j].q[0] = q.x;
-        a[j].q[1] = q.y;
-        a[j].q[2] = q.z;
-        a[j].q[3] = q.w;
-        a[j].as = xs[ku >> 2];
-        int s = __dp4a(static_cast<int>(q.x), 0x01010101, 0);
-        s = __dp4a(static_cast<int>(q.y), 0x01010101, s);
-        s = __dp4a(static_cast<int>(q.z), 0x01010101, s);
-        s = __dp4a(static_cast<int>(q.w), 0x01010101, s);
-        a[j].qs8 = 8 * s;
+    for (int i = 0; i < 4; ++i) {
+        const int k = 32 * lane + 1024 * i;
+        a.q[2 * i] = *reinterpret_cast<const uint4*>(xq + k);
+        a.q[2 * i + 1] = *reinterpret_cast<const uint4*>(xq + k + 16);
+        a.as[i] = xs[k >> 6];
+        a.qs8[i] = 8 * (qsum(a.q[2 * i]) + qsum(a.q[2 * i + 1]));
     }
 }
 
-// ---- reductions over the 256 consumer threads, fixed order --------------------------------
-// v[8] (rows) -> red[warp][row]
-__device__ __forceinline__ void reduce8(const float (&v)[8], float* red, int warp, int lane) {
+// down: 896 units of 16 over 14336, quantized into shared memory (read there by every chunk)
+__device__ __forceinline__ void stage_d(const half* act, uint8_t* xq, float* xs, int t, int lane) {
+    for (int u = t; u < 896; u += CTHREADS) {   // 896 is a multiple of 32: warp-uniform
+        float x[16];
+        unpack8(__ldcg(reinterpret_cast<const uint4*>(act + 16 * u)), x);
+        unpack8(__ldcg(reinterpret_cast<const uint4*>(act + 16 * u + 8)), x + 8);
+        float scale;
+        *reinterpret_cast<uint4*>(xq + 16 * u) = quant16(x, scale);
+        if ((lane & 3) == 0) xs[u >> 2] = scale;
+    }
+    cbar();
+}
+
+// ---- chunks: one warp, the whole chunk -------------------------------------------------------
+__device__ __forceinline__ void give_back(uint64_t* empty, unsigned slot, int lane) {
+    __syncwarp();
+    if (lane == 0) mbar_arrive(&empty[slot]);
+}
+
+// v[8] per lane (rows) -> every lane holds the 8 row sums (fixed order)
+__device__ __forceinline__ void reduce8(float (&v)[8], int lane) {
     const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
     float a[4], b[2];
 #pragma unroll
@@ -339,121 +394,89 @@ __device__ __forceinline__ void reduce8(const float (&v)[8], float* red, int war
     float c = keep + __shfl_xor_sync(0xffffffffu, give, 4);
     c += __shfl_xor_sync(0xffffffffu, c, 2);
     c += __shfl_xor_sync(0xffffffffu, c, 1);
-    if ((lane & 3) == 0) red[warp * 8 + (b4 ? 4 : 0) + (b3 ? 2 : 0) + (b2 ? 1 : 0)] = c;
-}
-__device__ __forceinline__ void reduce2(float v0, float v1, float* red, int warp, int lane) {
-    const bool b4 = lane & 16;
-    const float keep = b4 ? v1 : v0, give = b4 ? v0 : v1;
-    float c = keep + __shfl_xor_sync(0xffffffffu, give, 16);
-    c += __shfl_xor_sync(0xffffffffu, c, 8);
-    c += __shfl_xor_sync(0xffffffffu, c, 4);
-    c += __shfl_xor_sync(0xffffffffu, c, 2);
-    c += __shfl_xor_sync(0xffffffffu, c, 1);
-    if ((lane & 15) == 0) red[warp * 8 + (b4 ? 1 : 0)] = c;
+    // lane 4 r holds row (b4 ? 4 : 0) + (b3 ? 2 : 0) + (b2 ? 1 : 0) = r
+#pragma unroll
+    for (int r = 0; r < 8; ++r) v[r] = __shfl_sync(0xffffffffu, c, 4 * r);
 }
 
-// ---- the consumer's view of the ring --------------------------------------------------------
-// meta[slot] holds the slot's chunk index within its phase, or -1 for the end of the phase.
-struct Cursor {
-    unsigned c;
-    int par;
-};
-// the next slot and its chunk index; an end-of-phase slot is freed here
-__device__ __forceinline__ const uint8_t* next_chunk(uint8_t* ring, uint64_t* full, uint64_t* empty, const int* meta,
-                                                    Cursor& cur, int lane, int& id) {
-    const unsigned slot = cur.c % RING;
-    mbar_wait(&full[slot], (cur.c / RING) & 1);
-    id = meta[slot];
-    if (id < 0) {
-        __syncwarp();
-        if (lane == 0) mbar_arrive(&empty[slot]);
-        ++cur.c;
-    }
-    return ring + slot * SLOT;
-}
-__device__ __forceinline__ void give_back(uint64_t* empty, const Cursor& cur, int lane) {
-    __syncwarp();
-    if (lane == 0) mbar_arrive(&empty[cur.c % RING]);
-}
-// the row sums of this chunk, in lanes 0..R-1 of warp 0 (0 elsewhere)
-template <int R>
-__device__ __forceinline__ float finish(float* red, Cursor& cur, int warp, int lane) {
-    cbar();
-    float r = 0.f;
-    if (warp == 0 && lane < R) {
-        const float* rr = red + cur.par * 64;
+// 8 rows x 4096: row r at 2048 r, lane l reads 16 bytes at 16 l + 512 i (K 32 l + 1024 i); a row's
+// 32 scales at 16384 + 64 r are stored [l / 4][i], so a lane's four are one 8-byte word
+__device__ __forceinline__ void chunk_a(const uint8_t* s, uint64_t* empty, unsigned slot, const ActA& a, int lane,
+                                        float (&v)[8]) {
 #pragma unroll
-        for (int w = 0; w < 8; ++w) r += rr[w * 8 + lane];
+    for (int r = 0; r < 8; ++r) {
+        uint4 w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w[i] = *reinterpret_cast<const uint4*>(s + r * 2048 + 16 * lane + 512 * i);
+        const uint2 sc = *reinterpret_cast<const uint2*>(s + 16384 + r * 64 + (lane >> 2) * 8);
+        const half* hs = reinterpret_cast<const half*>(&sc);
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            acc = fmaf(static_cast<float>(dot32(w[i], a.q[2 * i], a.q[2 * i + 1], a.qs8[i])), __half2float(hs[i]) * a.as[i],
+                       acc);
+        v[r] = acc;
     }
-    ++cur.c;
-    cur.par ^= 1;
-    return r;
+    give_back(empty, slot, lane);
+    reduce8(v, lane);
 }
 
-// 8 rows x 4096: thread t reads 8 bytes of every row at 8 t (K [16 t, 16 t + 16))
-__device__ __forceinline__ float chunk_a(const uint8_t* s, uint64_t* empty, Cursor& cur, const Act16& a, float* red,
-                                         int t, int warp, int lane) {
-    uint2 w[8];
+__device__ __forceinline__ void warp_sum2(float& a, float& b) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) w[j] = *reinterpret_cast<const uint2*>(s + j * 2048 + 8 * t);
-    const uint4 sc = *reinterpret_cast<const uint4*>(s + 16384 + (t >> 3) * 16);
-    give_back(empty, cur, lane);
-    const half* hs = reinterpret_cast<const half*>(&sc);
-    float v[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] = static_cast<float>(dot16(w[j].x, w[j].y, a)) * (__half2float(hs[j]) * a.as);
-    reduce8(v, red + cur.par * 64, warp, lane);
-    return finish<8>(red, cur, warp, lane);
+    for (int o = 16; o > 0; o >>= 1) {
+        a += __shfl_xor_sync(0xffffffffu, a, o);
+        b += __shfl_xor_sync(0xffffffffu, b, o);
+    }
 }
 
-// 2 rows x 14336: thread t, unit u = t + 256 j at byte 8 u
-__device__ __forceinline__ float chunk_d(const uint8_t* s, uint64_t* empty, Cursor& cur, const Act16 (&a)[7], float* red,
-                                         int t, int warp, int lane) {
-    uint2 w[7];
-    half sc[7];
-#pragma unroll
-    for (int j = 0; j < 7; ++j) {
-        const int u = t + 256 * j, row = u >= 896, ku = u - 896 * row;
-        w[j] = *reinterpret_cast<const uint2*>(s + 8 * u);
-        sc[j] = *reinterpret_cast<const half*>(s + 14336 + 2 * (row * 112 + (ku >> 3)));
+// 2 rows x 14336: row r at 7168 r, unit u (16 K) at 8 u, lane units u = lane + 32 j; scales at
+// 14336 as [2 rows][112]; activations from shared memory
+__device__ __forceinline__ void chunk_d(const uint8_t* s, uint64_t* empty, unsigned slot, const uint8_t* xq,
+                                        const float* xs, int lane, float& v0, float& v1) {
+    float a0 = 0.f, a1 = 0.f;
+#pragma unroll 4
+    for (int j = 0; j < 28; ++j) {
+        const int u = lane + 32 * j;
+        const uint4 x = *reinterpret_cast<const uint4*>(xq + 16 * u);
+        const float as = xs[u >> 2];
+        const int qs8 = 8 * qsum(x);
+        const uint2 w0 = *reinterpret_cast<const uint2*>(s + 8 * u);
+        const uint2 w1 = *reinterpret_cast<const uint2*>(s + 7168 + 8 * u);
+        const float s0 = __half2float(*reinterpret_cast<const half*>(s + 14336 + 2 * (u >> 3)));
+        const float s1 = __half2float(*reinterpret_cast<const half*>(s + 14336 + 224 + 2 * (u >> 3)));
+        a0 = fmaf(static_cast<float>(dot16(w0.x, w0.y, x, qs8)), s0 * as, a0);
+        a1 = fmaf(static_cast<float>(dot16(w1.x, w1.y, x, qs8)), s1 * as, a1);
     }
-    give_back(empty, cur, lane);
-    float v0 = 0.f, v1 = 0.f;
-#pragma unroll
-    for (int j = 0; j < 7; ++j) {
-        const int u = t + 256 * j;
-        const float f = static_cast<float>(dot16(w[j].x, w[j].y, a[j])) * (__half2float(sc[j]) * a[j].as);
-        if (u >= 896) v1 += f; else v0 += f;
-    }
-    reduce2(v0, v1, red + cur.par * 64, warp, lane);
-    return finish<2>(red, cur, warp, lane);
+    give_back(empty, slot, lane);
+    warp_sum2(a0, a1);
+    v0 = a0;
+    v1 = a1;
 }
 
-// 2 rows x 4096 fp16: thread t, unit u = t + 256 j (8 values) at byte 16 u; row j / 2
-__device__ __forceinline__ float chunk_h(const uint8_t* s, uint64_t* empty, Cursor& cur, const float (&x)[16], float* red,
-                                         int t, int warp, int lane) {
-    uint4 w[4];
+// 2 rows x 4096 fp16: row r at 8192 r, lane units u = lane + 32 j of 8 values at 16 u; the normed
+// input (fp16) from shared memory
+__device__ __forceinline__ void chunk_h(const uint8_t* s, uint64_t* empty, unsigned slot, const half* xn, int lane,
+                                        float& v0, float& v1) {
+    float a0 = 0.f, a1 = 0.f;
+#pragma unroll 4
+    for (int j = 0; j < 16; ++j) {
+        const int u = lane + 32 * j;
+        float x[8];
+        unpack8(*reinterpret_cast<const uint4*>(xn + 8 * u), x);
+        const uint4 w0 = *reinterpret_cast<const uint4*>(s + 16 * u);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(s + 8192 + 16 * u);
+        const half* h0 = reinterpret_cast<const half*>(&w0);
+        const half* h1 = reinterpret_cast<const half*>(&w1);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) w[j] = *reinterpret_cast<const uint4*>(s + 16 * (t + 256 * j));
-    give_back(empty, cur, lane);
-    float v[2] = {0.f, 0.f};
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const half* h = reinterpret_cast<const half*>(&w[j]);
-#pragma unroll
-        for (int e = 0; e < 8; ++e) v[j >> 1] = fmaf(__half2float(h[e]), x[(j & 1) * 8 + e], v[j >> 1]);
+        for (int e = 0; e < 8; ++e) {
+            a0 = fmaf(__half2float(h0[e]), x[e], a0);
+            a1 = fmaf(__half2float(h1[e]), x[e], a1);
+        }
     }
-    reduce2(v[0], v[1], red + cur.par * 64, warp, lane);
-    return finish<2>(red, cur, warp, lane);
-}
-
-// every consumer's chunks of this phase are published by one addition of their count
-__device__ __forceinline__ void arrive_add(unsigned* p, int n) {
-    cbar();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        atomicAdd(p, static_cast<unsigned>(n));
-    }
+    give_back(empty, slot, lane);
+    warp_sum2(a0, a1);
+    v0 = a0;
+    v1 = a1;
 }
 
 // ---- producer ------------------------------------------------------------------------------
@@ -462,18 +485,20 @@ __device__ __forceinline__ void arrive_add(unsigned* p, int n) {
 #else
 #define MEGA_BCAST(v) __shfl_sync(0xffffffffu, (v), 0)
 #endif
-// take the claim made CLAIMS claims ago; past the phase's end, stop (the CLAIMS claims in flight
-// all lie past it too, since one thread's claims on one counter only grow); else claim again
+// Take the claim made CLAIMS claims ago.  Past the phase's end, or past this SM's quota (a NONE
+// claim), stop: the claims still in flight all lie past the end too (one thread's claims on one
+// counter only grow), and no claim is ever made past the quota, so no chunk is claimed and
+// dropped.  Else claim again while under the quota, and copy the chunk.
 #define MEGA_CLAIM(q)                                                                          \
     {                                                                                          \
-        const unsigned idx = MEGA_BCAST(q) - base;                                             \
+        const unsigned idx = MEGA_BCAST(q);                                                    \
         if (idx >= total) break;                                                               \
-        if (lane == 0) q = atomicAdd(counter, 1u);                                             \
-        issue(src0 + static_cast<size_t>(idx) * bytes, bytes, static_cast<int>(idx));          \
+        q = claim();                                                                           \
+        issue(src0 + static_cast<size_t>(idx) * bytes, bytes, tag | static_cast<int>(idx));    \
     }
 
-__device__ __forceinline__ void produce(const Params& p, int sm, unsigned gen, uint8_t* ring, uint64_t* full,
-                                        uint64_t* empty, int* meta, int lane) {
+__device__ __forceinline__ void produce(const Params& p, int sm, uint8_t* ring, uint64_t* full, uint64_t* empty,
+                                        int* meta, volatile unsigned* seqs, int lane) {
 #if __CUDA_ARCH__ >= 900
     if (lane != 0) return;
     uint64_t policy;
@@ -494,13 +519,17 @@ __device__ __forceinline__ void produce(const Params& p, int sm, unsigned gen, u
             mbar_wait(&empty[slot], (k - 1) & 1);
 #endif
         }
+        // The slot is free for sequence c: its fill for c - RING has completed (it was consumed).
+        // A consumer waits for this before testing the full barrier's parity for c, so the
+        // parity can never be mistaken for that of the fill two phases back.
+        if (lane == 0) seqs[slot] = c;
         return slot;
     };
-    auto issue = [&](const uint8_t* src, unsigned bytes, int id) {
+    auto issue = [&](const uint8_t* src, unsigned bytes, int tagged) {
         const unsigned slot = acquire();
         uint8_t* dst = ring + slot * SLOT;
 #if __CUDA_ARCH__ >= 900
-        meta[slot] = id;   // published by the arrive below (release)
+        meta[slot] = tagged;   // published by the arrive below (release)
         asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.expect_tx.shared.b64 st, [%0], %1;\n\t}" ::"r"(saddr(&full[slot])),
                      "r"(bytes)
                      : "memory");
@@ -513,58 +542,68 @@ __device__ __forceinline__ void produce(const Params& p, int sm, unsigned gen, u
         for (unsigned off = lane * 16; off < bytes; off += 512)
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(saddr(dst) + off), "l"(src + off) : "memory");
         asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(saddr(&full[slot])) : "memory");
-        if (lane == 0) {   // the 33rd arrival publishes the index
-            meta[slot] = id;
+        if (lane == 0) {   // the 33rd arrival publishes the tag
+            meta[slot] = tagged;
             mbar_arrive(&full[slot]);
         }
 #endif
         ++c;
     };
-    auto marker = [&]() {
+    auto marker = [&](int tagged) {   // a slot with a tag and no data
         const unsigned slot = acquire();
 #if __CUDA_ARCH__ >= 900
-        meta[slot] = -1;
+        meta[slot] = tagged;
         mbar_arrive(&full[slot]);
 #else
         if (lane == 0) {
-            meta[slot] = -1;
+            meta[slot] = tagged;
             mbar_arrive(&full[slot]);
         }
         mbar_arrive(&full[slot]);
 #endif
         ++c;
     };
-    auto phase = [&](unsigned* counter, unsigned members, unsigned total, const uint8_t* src0, unsigned bytes) {
-        const unsigned base = gen * (total + members * CLAIMS);
-        unsigned q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-        if (lane == 0) {
-            q0 = atomicAdd(counter, 1u);
-            q1 = atomicAdd(counter, 1u);
-            q2 = atomicAdd(counter, 1u);
-            q3 = atomicAdd(counter, 1u);
-        }
+    // A phase's chunks are claimed from its counter (reset to 0 between launches, see the step):
+    // at most share + share / 8 per SM (at least share + 1), so an SM that reaches a small phase
+    // first, with a ring of room, cannot take most of it while the others wait.
+    auto phase = [&](unsigned* counter, unsigned members, unsigned total, const uint8_t* src0, unsigned bytes,
+                     int ph) {
+        constexpr unsigned NONE = 0xFFFFFFFFu;
+        const int tag = ph << TAG_SHIFT;
+        const unsigned share = (total + members - 1) / members;
+        const unsigned quota = share + max(1u, share / 8);
+        unsigned made = 0;
+        auto claim = [&]() -> unsigned {
+            if (made == quota) return NONE;
+            ++made;
+            return lane == 0 ? atomicAdd(counter, 1u) : NONE;
+        };
+        unsigned q0 = claim(), q1 = claim(), q2 = claim(), q3 = claim();
         for (;;) {
             MEGA_CLAIM(q0)
             MEGA_CLAIM(q1)
             MEGA_CLAIM(q2)
             MEGA_CLAIM(q3)
         }
-        marker();
+        // wait for the claims still in flight, so none lands after the counter's reset
+        asm volatile("" ::"r"(q0), "r"(q1), "r"(q2), "r"(q3));
     };
     static_assert(CLAIMS == 4, "phase() keeps four claims in flight");
     for (int l = 0; l < NLAYER; ++l) {
         unsigned* cl = p.ctr + (CL_LAYER + l * 11) * CSTRIDE;
         if (g >= 0)
-            phase(cl + g * CSTRIDE, S, N_QKV, p.stream + W_QKV + (static_cast<size_t>(l) * KVH + g) * N_QKV * CH_A, CH_A);
-        phase(cl + 8 * CSTRIDE, nsm, N_O, p.stream + W_O + static_cast<size_t>(l) * N_O * CH_A, CH_A);
-        phase(cl + 9 * CSTRIDE, nsm, N_GU, p.stream + W_GU + static_cast<size_t>(l) * N_GU * CH_A, CH_A);
-        phase(cl + 10 * CSTRIDE, nsm, N_D, p.stream + W_D + static_cast<size_t>(l) * N_D * CH_D, CH_D);
+            phase(cl + g * CSTRIDE, S, N_QKV, p.stream + W_QKV + (static_cast<size_t>(l) * KVH + g) * N_QKV * CH_A, CH_A,
+                  4 * l);
+        phase(cl + 8 * CSTRIDE, nsm, N_O, p.stream + W_O + static_cast<size_t>(l) * N_O * CH_A, CH_A, 4 * l + 1);
+        phase(cl + 9 * CSTRIDE, nsm, N_GU, p.stream + W_GU + static_cast<size_t>(l) * N_GU * CH_A, CH_A, 4 * l + 2);
+        phase(cl + 10 * CSTRIDE, nsm, N_D, p.stream + W_D + static_cast<size_t>(l) * N_D * CH_D, CH_D, 4 * l + 3);
 #ifdef MEGA_TRACE
         if (lane == 0) p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_STALL + l] = stall;
         stall = 0;
 #endif
     }
-    phase(p.ctr + CL_H * CSTRIDE, nsm, p.vocab / 2, p.stream + W_H, CH_H);
+    phase(p.ctr + CL_H * CSTRIDE, nsm, p.vocab / 2, p.stream + W_H, CH_H, PH_HEAD);
+    for (int w = 0; w < CWARPS; ++w) marker(PH_END << TAG_SHIFT);   // one per consumer warp
 #ifdef MEGA_TRACE
     if (lane == 0) {
         p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_STALL + NLAYER] = stall;
@@ -573,15 +612,44 @@ __device__ __forceinline__ void produce(const Params& p, int sm, unsigned gen, u
 #endif
 }
 
+// RoPE at fp16 on the 4 dims a lane holds (4 lane .. 4 lane + 3), the partner half in lane ^ 16:
+// x cos + rotate_half(x) sin, each product and the sum rounded to fp16
+__device__ __forceinline__ uint2 rope4(uint2 raw, const half* cosr, const half* sinr, int lane) {
+    uint2 other;
+    other.x = __shfl_xor_sync(0xffffffffu, raw.x, 16);
+    other.y = __shfl_xor_sync(0xffffffffu, raw.y, 16);
+    const half* x = reinterpret_cast<const half*>(&raw);
+    const half* o = reinterpret_cast<const half*>(&other);
+    uint2 out;
+    half* y = reinterpret_cast<half*>(&out);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = 4 * lane + i;
+        const half rot = lane < 16 ? __hneg(o[i]) : o[i];
+        y[i] = __hadd(__hmul(x[i], cosr[d]), __hmul(rot, sinr[d]));
+    }
+    return out;
+}
+
+__device__ __forceinline__ uint4 pack8(const half (&h)[8]) {
+    uint4 r;
+    half* d = reinterpret_cast<half*>(&r);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[i] = h[i];
+    return r;
+}
+
 // ---- the step -------------------------------------------------------------------------------
 __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* ring = smem;
     uint8_t* uni = smem + OFF_U;
-    float* red = reinterpret_cast<float*>(smem + OFF_RED);
     float* fmisc = reinterpret_cast<float*>(smem + OFF_MISC);
     int* imisc = reinterpret_cast<int*>(smem + OFF_MISC);
-    int* meta = imisc + 40;   // [RING]
+    // misc words: block sums [0, 16), scalars [32, 36), slot tags [40, 40 + RING), head maxima
+    // [64, 80) and their rows [80, 96), slot sequence numbers [96, 96 + RING)
+    int* meta = imisc + 40;
+    volatile unsigned* seqs = reinterpret_cast<volatile unsigned*>(imisc + 96);
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + OFF_BAR);
     uint64_t* empty = full + RING;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, sm = blockIdx.x;
@@ -595,7 +663,8 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
 #endif
         for (int i = 0; i < RING; ++i) {
             mbar_init(&full[i], full_count);
-            mbar_init(&empty[i], 8);   // one arrival per consumer warp
+            mbar_init(&empty[i], 1);   // the one consumer warp of the slot
+            seqs[i] = 0xFFFFFFFFu;
         }
 #if __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -606,27 +675,48 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
     }
     __syncthreads();
     const unsigned gen = static_cast<unsigned>(imisc[32]);
-    if (warp == 8) {
-        produce(p, sm, gen, ring, full, empty, meta, lane);
+    if (warp == CWARPS) {
+        produce(p, sm, ring, full, empty, meta, seqs, lane);
         return;
     }
 
     const int* ss = p.sched_sm + sm * 8;
     const int g = ss[0], gs = ss[1], S = p.gsize, cap = p.capacity;
     const int pos = imisc[33], token = imisc[34], ctx = pos + 1;
-    const int nsplit = min(S, (ctx + 31) / 32);
-    float* ssum = fmisc;   // 8 floats for block sums
-    Cursor cur{0u, 0};
-    // run body(slot bytes, chunk index) over this SM's chunks of the phase; returns their count
-    auto consume = [&](auto&& body) {
-        int n = 0;
+    const int nsplit = min(S, (ctx + 15) / 16);
+    float* ssum = fmisc;   // CWARPS floats for block sums
+    uint8_t* xq = uni;
+    float* xs = reinterpret_cast<float*>(uni + 14336);
+    half* res = reinterpret_cast<half*>(uni + RES_OFF);   // o and down: the residual row values
+    unsigned c = warp;   // this warp's next slot sequence number (warp, warp + CWARPS, ...)
+    // Run this warp's chunks of phase `ph`: body(slot bytes, slot, chunk index) for every slot
+    // tagged with it, until a slot with a later tag (left for its phase).  Returns the count.
+    // MEGA_TRACE: warp 0's time waiting for slots and computing, per phase kind.
+    unsigned long long twait[5] = {0, 0, 0, 0, 0}, tbusy[5] = {0, 0, 0, 0, 0};
+    auto consume = [&](int ph, int kind, auto&& body) {
+        unsigned n = 0;
         for (;;) {
-            int id;
-            const uint8_t* s = next_chunk(ring, full, empty, meta, cur, lane, id);
-            if (id < 0) break;
-            body(s, id);
+            const unsigned slot = c % RING;
+#ifdef MEGA_TRACE
+            const unsigned long long t0 = gtime();
+#endif
+            while (seqs[slot] != c) {   // the producer has taken the slot for sequence c
+            }
+            mbar_wait(&full[slot], (c / RING) & 1);
+            const int m = meta[slot];
+#ifdef MEGA_TRACE
+            const unsigned long long t1 = gtime();
+            twait[kind] += t1 - t0;
+#endif
+            if ((m >> TAG_SHIFT) != ph) break;
+            body(ring + slot * SLOT, slot, m & ((1 << TAG_SHIFT) - 1));
+            c += CWARPS;
             ++n;
+#ifdef MEGA_TRACE
+            tbusy[kind] += gtime() - t1;
+#endif
         }
+        (void)kind;
         return n;
     };
 
@@ -650,92 +740,117 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
             }
             if (l > 0) wait_all(ctr + C_D * CSTRIDE, base * N_D);
             TRACE(l * TR_EV + 1);
-            const Act16 a = stage_a<true>(hin, p.norm1 + static_cast<size_t>(l) * HID, p.eps, ssum, t, warp, lane);
-            const int n = consume([&](const uint8_t* s, int ci) {
-                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
-                if (warp == 0) {
-                    const int hb = ci >> 4;
-                    const int d = 4 * (ci & 15) + ((lane & 7) >> 1) + 64 * (lane & 1);
-                    const half rh = __float2half_rn(r);
-                    half out = rh;
-                    const half other = __shfl_xor_sync(0xffffffffu, rh, 1);
-                    if (hb < 5 && lane < 8) {   // RoPE at fp16: x cos + rotate_half(x) sin
-                        const float o = __half2float(other);
-                        const half a1 = __hmul(rh, p.cosv[static_cast<size_t>(pos) * HD + d]);
-                        const half a2 = __hmul(__float2half_rn((lane & 1) ? o : -o), p.sinv[static_cast<size_t>(pos) * HD + d]);
-                        out = __hadd(a1, a2);
-                    }
-                    if (lane < 8) {
-                        if (hb < 4) p.qbuf[g * 512 + hb * HD + d] = out;
-                        else if (hb == 4) kc[(static_cast<size_t>(g) * cap + pos) * HD + d] = out;
-                        else vc[(static_cast<size_t>(g) * cap + pos) * HD + d] = out;
-                    }
+            if (sm == 0 && t == 0) {
+                // Reset the claim counters of layer l - 2 (of the previous launch's layer 30 and 31
+                // at l = 0, 1): every chunk of that layer was computed before layer l - 1's down
+                // rows were (the wait above), and every claim on it has landed (produce()).
+                const int r = (l + NLAYER - 2) % NLAYER;
+                for (int i = 0; i < 11; ++i) atomicExch(ctr + (CL_LAYER + r * 11 + i) * CSTRIDE, 0u);
+                if (l == 2) atomicExch(ctr + CL_H * CSTRIDE, 0u);   // the previous launch's head
+            }
+            ActA a;
+            stage_a<true>(hin, p.norm1 + static_cast<size_t>(l) * HID, p.eps, ssum, xq, xs, a, t, warp, lane);
+            half* raw = p.qkv + g * GROUP_ROWS;
+            const unsigned n = consume(4 * l, 0, [&](const uint8_t* s, unsigned slot, int ci) {
+                float v[8];
+                chunk_a(s, empty, slot, a, lane, v);
+                if (lane == 0) {
+                    half h[8];
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) h[r] = __float2half_rn(v[r]);
+                    *reinterpret_cast<uint4*>(raw + 8 * ci) = pack8(h);
                 }
             });
             TRACE(l * TR_EV + 2);
-            arrive_add(ctr + (C_QKV + g) * CSTRIDE, n);
+            warp_arrive(ctr + (C_QKV + g) * CSTRIDE, n, lane);
 
             if (attends) {
                 wait_all(ctr + (C_QKV + g) * CSTRIDE, (base + 1) * N_QKV);
                 TRACE(l * TR_EV + 3);
+                const half* cosr = p.cosv + static_cast<size_t>(pos) * HD;
+                const half* sinr = p.sinv + static_cast<size_t>(pos) * HD;
                 float* att = reinterpret_cast<float*>(uni);
-                float q[4][4], m[4], sum[4], o[4][4];
-#pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    const uint2 qq = __ldcg(reinterpret_cast<const uint2*>(p.qbuf + g * 512 + h * HD + 4 * lane));
-                    const half* qh = reinterpret_cast<const half*>(&qq);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        q[h][i] = __half2float(qh[i]);
-                        o[h][i] = 0.f;
-                    }
-                    m[h] = -INFINITY;
-                    sum[h] = 0.f;
-                }
-                constexpr float scale = 0.08838834764831845f;   // 1 / sqrt(128)
-                for (int pp = p0 + warp; pp < p1; pp += 8) {
-                    const size_t off = (static_cast<size_t>(g) * cap + pp) * HD + 4 * lane;
-                    const uint2 kk = __ldcg(reinterpret_cast<const uint2*>(kc + off));
-                    const uint2 vv = __ldcg(reinterpret_cast<const uint2*>(vc + off));
-                    const half* kh = reinterpret_cast<const half*>(&kk);
-                    const half* vh = reinterpret_cast<const half*>(&vv);
-                    float sc[4];
+                if (warp < AW) {   // warps 0 .. AW - 1 attend
+                    float q[4][4], m[4], sum[4], o[4][4];
 #pragma unroll
                     for (int h = 0; h < 4; ++h) {
-                        float s = 0.f;
+                        const uint2 qq = rope4(__ldcg(reinterpret_cast<const uint2*>(raw + h * HD + 4 * lane)), cosr, sinr, lane);
+                        const half* qh = reinterpret_cast<const half*>(&qq);
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) s = fmaf(q[h][i], __half2float(kh[i]), s);
-                        sc[h] = warp_sum(s) * scale;
+                        for (int i = 0; i < 4; ++i) {
+                            q[h][i] = __half2float(qh[i]);
+                            o[h][i] = 0.f;
+                        }
+                        m[h] = -INFINITY;
+                        sum[h] = 0.f;
+                    }
+                    // the current position's K (rotated) and V, from this step's rows
+                    const uint2 kn = rope4(__ldcg(reinterpret_cast<const uint2*>(raw + 4 * HD + 4 * lane)), cosr, sinr, lane);
+                    const uint2 vn = __ldcg(reinterpret_cast<const uint2*>(raw + 5 * HD + 4 * lane));
+                    if (p0 <= pos && pos < p1 && warp == 0) {   // this split holds the position: write the cache row
+                        const size_t off = (static_cast<size_t>(g) * cap + pos) * HD + 4 * lane;
+                        *reinterpret_cast<uint2*>(kc + off) = kn;
+                        *reinterpret_cast<uint2*>(vc + off) = vn;
+                    }
+                    constexpr float scale = 0.08838834764831845f;   // 1 / sqrt(128)
+                    for (int b0 = p0 + warp; b0 < p1; b0 += 4 * AW) {   // 4 positions per warp, loads first
+                        uint2 kk[4], vv[4];
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const int pp = b0 + AW * u;
+                            kk[u] = kn;
+                            vv[u] = vn;
+                            if (pp < p1 && pp != pos) {
+                                const size_t off = (static_cast<size_t>(g) * cap + pp) * HD + 4 * lane;
+                                kk[u] = __ldcg(reinterpret_cast<const uint2*>(kc + off));
+                                vv[u] = __ldcg(reinterpret_cast<const uint2*>(vc + off));
+                            }
+                        }
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            if (b0 + AW * u >= p1) break;
+                            const half* kh = reinterpret_cast<const half*>(&kk[u]);
+                            const half* vh = reinterpret_cast<const half*>(&vv[u]);
+                            float sc[4];
+#pragma unroll
+                            for (int h = 0; h < 4; ++h) {
+                                float s = 0.f;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) s = fmaf(q[h][i], __half2float(kh[i]), s);
+                                sc[h] = warp_sum(s) * scale;
+                            }
+#pragma unroll
+                            for (int h = 0; h < 4; ++h) {
+                                const float mn = fmaxf(m[h], sc[h]);
+                                const float corr = __expf(m[h] - mn), e = __expf(sc[h] - mn);
+                                sum[h] = sum[h] * corr + e;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) o[h][i] = o[h][i] * corr + e * __half2float(vh[i]);
+                                m[h] = mn;
+                            }
+                        }
                     }
 #pragma unroll
                     for (int h = 0; h < 4; ++h) {
-                        const float mn = fmaxf(m[h], sc[h]);
-                        const float corr = __expf(m[h] - mn), e = __expf(sc[h] - mn);
-                        sum[h] = sum[h] * corr + e;
+                        float* dst = att + (warp * 4 + h) * PART;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) o[h][i] = o[h][i] * corr + e * __half2float(vh[i]);
-                        m[h] = mn;
-                    }
-                }
-#pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    float* dst = att + (warp * 4 + h) * PART;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) dst[4 * lane + i] = o[h][i];
-                    if (lane == 0) {
-                        dst[HD] = m[h];
-                        dst[HD + 1] = sum[h];
+                        for (int i = 0; i < 4; ++i) dst[4 * lane + i] = o[h][i];
+                        if (lane == 0) {
+                            dst[HD] = m[h];
+                            dst[HD + 1] = sum[h];
+                        }
                     }
                 }
                 cbar();
-                {   // combine the 8 warps: thread t -> head t / 64, dims 2 (t % 64) and + 1
-                    const int h = t >> 6, d = 2 * (t & 63);
+                // combine the AW warps: item i -> head i / 64, dims 2 (i % 64) and + 1
+                for (int item = t; item < 256; item += CTHREADS) {
+                    const int h = item >> 6, d = 2 * (item & 63);
                     float M = -INFINITY;
 #pragma unroll
-                    for (int w = 0; w < 8; ++w) M = fmaxf(M, att[(w * 4 + h) * PART + HD]);
+                    for (int w = 0; w < AW; ++w) M = fmaxf(M, att[(w * 4 + h) * PART + HD]);
                     float Sm = 0.f, O0 = 0.f, O1 = 0.f;
 #pragma unroll
-                    for (int w = 0; w < 8; ++w) {
+                    for (int w = 0; w < AW; ++w) {
                         const float* src = att + (w * 4 + h) * PART;
                         const float e = src[HD] == -INFINITY ? 0.f : __expf(src[HD] - M);
                         Sm += src[HD + 1] * e;
@@ -745,7 +860,7 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
                     float* dst = p.part + ((static_cast<size_t>(g) * MAXG + gs) * 4 + h) * PART;
                     dst[d] = O0;
                     dst[d + 1] = O1;
-                    if ((t & 63) == 0) {
+                    if ((item & 63) == 0) {
                         dst[HD] = M;
                         dst[HD + 1] = Sm;
                     }
@@ -758,23 +873,26 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
                     if (imisc[35]) __threadfence();
                 }
                 cbar();
-                if (imisc[35]) {   // the last split combines the group's partials
-                    const int h = t >> 6, d = 2 * (t & 63);
-                    float M = -INFINITY;
-                    for (int s = 0; s < nsplit; ++s)
-                        M = fmaxf(M, __ldcg(p.part + ((static_cast<size_t>(g) * MAXG + s) * 4 + h) * PART + HD));
-                    float Sm = 0.f, O0 = 0.f, O1 = 0.f;
-                    for (int s = 0; s < nsplit; ++s) {
-                        const float* src = p.part + ((static_cast<size_t>(g) * MAXG + s) * 4 + h) * PART;
-                        const float ms = __ldcg(src + HD);
-                        const float e = ms == -INFINITY ? 0.f : __expf(ms - M);
-                        Sm += __ldcg(src + HD + 1) * e;
-                        O0 += __ldcg(src + d) * e;
-                        O1 += __ldcg(src + d + 1) * e;
+                if (imisc[35]) {   // the last split combines the group's partials, in split order
+                    for (int item = t; item < 256; item += CTHREADS) {
+                        const int h = item >> 6, d = 2 * (item & 63);
+                        float M = -INFINITY, Sm = 0.f, O0 = 0.f, O1 = 0.f;
+#pragma unroll 4
+                        for (int s = 0; s < nsplit; ++s) {
+                            const float* src = p.part + ((static_cast<size_t>(g) * MAXG + s) * 4 + h) * PART;
+                            const float ms = __ldcg(src + HD), ls = __ldcg(src + HD + 1);
+                            const float o0 = __ldcg(src + d), o1 = __ldcg(src + d + 1);
+                            if (ms == -INFINITY) continue;
+                            const float mn = fmaxf(M, ms), a = __expf(M - mn), b = __expf(ms - mn);
+                            Sm = Sm * a + ls * b;
+                            O0 = O0 * a + o0 * b;
+                            O1 = O1 * a + o1 * b;
+                            M = mn;
+                        }
+                        const float inv = 1.f / Sm;
+                        p.attn[g * 512 + h * HD + d] = __float2half_rn(O0 * inv);
+                        p.attn[g * 512 + h * HD + d + 1] = __float2half_rn(O1 * inv);
                     }
-                    const float inv = 1.f / Sm;
-                    p.attn[g * 512 + h * HD + d] = __float2half_rn(O0 * inv);
-                    p.attn[g * 512 + h * HD + d + 1] = __float2half_rn(O1 * inv);
                     cbar();
                     if (t == 0) {
                         atomicExch(ctr + (C_ATT + g) * CSTRIDE, 0u);
@@ -790,105 +908,150 @@ __global__ void __launch_bounds__(THREADS, 1) mega_step_kernel(const Params p) {
         wait_all(ctr + C_AO * CSTRIDE, (base + 1) * KVH);
         TRACE(l * TR_EV + 5);
         {
-            const Act16 a = stage_a<false>(p.attn, nullptr, 0.f, ssum, t, warp, lane);
-            const int n = consume([&](const uint8_t* s, int ci) {
-                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
-                if (warp == 0 && lane < 8) {
-                    const int row = 8 * ci + lane;
-                    p.h1[row] = __hadd(ld_half_cg(hin + row), __float2half_rn(r));
+            // the residual rows into shared memory (stage_a's barrier publishes them)
+            for (int u = t; u < 256; u += CTHREADS) {
+                *reinterpret_cast<uint4*>(res + 16 * u) = __ldcg(reinterpret_cast<const uint4*>(hin + 16 * u));
+                *reinterpret_cast<uint4*>(res + 16 * u + 8) = __ldcg(reinterpret_cast<const uint4*>(hin + 16 * u + 8));
+            }
+            ActA a;
+            stage_a<false>(p.attn, nullptr, 0.f, ssum, xq, xs, a, t, warp, lane);
+            const unsigned n = consume(4 * l + 1, 1, [&](const uint8_t* s, unsigned slot, int ci) {
+                float v[8];
+                chunk_a(s, empty, slot, a, lane, v);
+                if (lane == 0) {
+                    const uint4 rv = *reinterpret_cast<const uint4*>(res + 8 * ci);
+                    const half* rh = reinterpret_cast<const half*>(&rv);
+                    half h[8];
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) h[r] = __hadd(rh[r], __float2half_rn(v[r]));
+                    *reinterpret_cast<uint4*>(p.h1 + 8 * ci) = pack8(h);
                 }
             });
             TRACE(l * TR_EV + 6);
-            arrive_add(ctr + C_O * CSTRIDE, n);
+            warp_arrive(ctr + C_O * CSTRIDE, n, lane);
+            TRACE(l * TR_EV + 11);
         }
 
-        // ---- gate/up -> act ----
+        // ---- gate/up -> SiLU(gate) * up ----
         wait_all(ctr + C_O * CSTRIDE, (base + 1) * N_O);
         TRACE(l * TR_EV + 7);
         {
-            const Act16 a = stage_a<true>(p.h1, p.norm2 + static_cast<size_t>(l) * HID, p.eps, ssum, t, warp, lane);
-            const int n = consume([&](const uint8_t* s, int ci) {
-                const float r = chunk_a(s, empty, cur, a, red, t, warp, lane);
-                if (warp == 0) {
-                    const float up = __shfl_down_sync(0xffffffffu, r, 4);
-                    if (lane < 4) {
-                        const float gt = __half2float(__float2half_rn(r));
+            ActA a;
+            stage_a<true>(p.h1, p.norm2 + static_cast<size_t>(l) * HID, p.eps, ssum, xq, xs, a, t, warp, lane);
+            const unsigned n = consume(4 * l + 2, 2, [&](const uint8_t* s, unsigned slot, int ci) {
+                float v[8];   // rows: gate c, up c for channels c = 4 ci .. 4 ci + 3
+                chunk_a(s, empty, slot, a, lane, v);
+                if (lane == 0) {
+                    uint2 out;
+                    half* o = reinterpret_cast<half*>(&out);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float gt = __half2float(__float2half_rn(v[2 * j]));
                         const half silu = __float2half_rn(gt / (1.f + expf(-gt)));
-                        p.act[4 * ci + lane] = __hmul(silu, __float2half_rn(up));
+                        o[j] = __hmul(silu, __float2half_rn(v[2 * j + 1]));
                     }
+                    *reinterpret_cast<uint2*>(p.act + 4 * ci) = out;
                 }
             });
             TRACE(l * TR_EV + 8);
-            arrive_add(ctr + C_GU * CSTRIDE, n);
+            warp_arrive(ctr + C_GU * CSTRIDE, n, lane);
         }
 
         // ---- down + residual -> h0 ----
         wait_all(ctr + C_GU * CSTRIDE, (base + 1) * N_GU);
         TRACE(l * TR_EV + 9);
         {
-            Act16 a[7];
-            stage_d(p.act, uni, reinterpret_cast<float*>(uni + 14336), a, t, warp, lane);
-            const int n = consume([&](const uint8_t* s, int ci) {
-                const float r = chunk_d(s, empty, cur, a, red, t, warp, lane);
-                if (warp == 0 && lane < 2) {
-                    const int row = 2 * ci + lane;
-                    p.h0[row] = __hadd(ld_half_cg(p.h1 + row), __float2half_rn(r));
+            for (int u = t; u < 256; u += CTHREADS) {
+                *reinterpret_cast<uint4*>(res + 16 * u) = __ldcg(reinterpret_cast<const uint4*>(p.h1 + 16 * u));
+                *reinterpret_cast<uint4*>(res + 16 * u + 8) = __ldcg(reinterpret_cast<const uint4*>(p.h1 + 16 * u + 8));
+            }
+            stage_d(p.act, xq, xs, t, lane);
+            const unsigned n = consume(4 * l + 3, 3, [&](const uint8_t* s, unsigned slot, int ci) {
+                float v0, v1;
+                chunk_d(s, empty, slot, xq, xs, lane, v0, v1);
+                if (lane == 0) {
+                    const __half2 r2 = *reinterpret_cast<const __half2*>(res + 2 * ci);
+                    *reinterpret_cast<__half2*>(p.h0 + 2 * ci) =
+                        __halves2half2(__hadd(__low2half(r2), __float2half_rn(v0)), __hadd(__high2half(r2), __float2half_rn(v1)));
                 }
             });
             TRACE(l * TR_EV + 10);
-            arrive_add(ctr + C_D * CSTRIDE, n);
+            warp_arrive(ctr + C_D * CSTRIDE, n, lane);
         }
     }
 
     // ---- final RMSNorm + lm_head + argmax ----
     wait_all(ctr + C_D * CSTRIDE, (gen * NLAYER + NLAYER) * N_D);
     TRACE(TR_HEAD);
-    float x[16];
+    half* xn = reinterpret_cast<half*>(uni);   // the normed input, fp16
     {
-        unpack8(__ldcg(reinterpret_cast<const uint4*>(p.h0 + 8 * t)), x);
-        unpack8(__ldcg(reinterpret_cast<const uint4*>(p.h0 + 2048 + 8 * t)), x + 8);
-        float s = 0.f;
+        float y[SU][16], s = 0.f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) s += x[j] * x[j];
-        const float inv = rms_inv(block_sum(s, ssum, warp, lane), p.eps);
-        const uint4 w0 = __ldg(reinterpret_cast<const uint4*>(p.normf + 8 * t));
-        const uint4 w1 = __ldg(reinterpret_cast<const uint4*>(p.normf + 2048 + 8 * t));
-        const half* hw0 = reinterpret_cast<const half*>(&w0);
-        const half* hw1 = reinterpret_cast<const half*>(&w1);
+        for (int k = 0; k < SU; ++k) {
+            const int u = t + CTHREADS * k;
+            if (u < 256) {
+                unpack8(__ldcg(reinterpret_cast<const uint4*>(p.h0 + 16 * u)), y[k]);
+                unpack8(__ldcg(reinterpret_cast<const uint4*>(p.h0 + 16 * u + 8)), y[k] + 8);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            x[j] = rms_apply(x[j], inv, hw0[j]);
-            x[j + 8] = rms_apply(x[j + 8], inv, hw1[j]);
+                for (int j = 0; j < 16; ++j) s += y[k][j] * y[k][j];
+            }
         }
+        const float inv = rms_inv(block_sum(s, ssum, warp, lane), p.eps);
+#pragma unroll
+        for (int k = 0; k < SU; ++k) {
+            const int u = t + CTHREADS * k;
+            if (u < 256)
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    xn[16 * u + j] = __float2half_rn(rms_apply(y[k][j], inv, p.normf[16 * u + j]));
+        }
+        cbar();
     }
     float best = -INFINITY;
     int besti = 0x7fffffff;
-    consume([&](const uint8_t* s, int ci) {
-        const float r = chunk_h(s, empty, cur, x, red, t, warp, lane);
-        if (warp == 0 && lane < 2) {
-            const int row = 2 * ci + lane;
-            if (p.write_logits) p.logits[row] = r;
-            if (r > best || (r == best && row < besti)) {
-                best = r;
+    consume(PH_HEAD, 4, [&](const uint8_t* s, unsigned slot, int ci) {
+        float v0, v1;
+        chunk_h(s, empty, slot, xn, lane, v0, v1);
+        if (lane == 0) {
+            const int row = 2 * ci;
+            if (p.write_logits) {
+                p.logits[row] = v0;
+                p.logits[row + 1] = v1;
+            }
+            if (v0 > best || (v0 == best && row < besti)) {
+                best = v0;
                 besti = row;
+            }
+            if (v1 > best || (v1 == best && row + 1 < besti)) {
+                best = v1;
+                besti = row + 1;
             }
         }
     });
-    if (warp == 0) {
-        const float ob = __shfl_xor_sync(0xffffffffu, best, 1);
-        const int oi = __shfl_xor_sync(0xffffffffu, besti, 1);
-        if (lane == 0) {
-            if (ob > best || (ob == best && oi < besti)) {
-                best = ob;
-                besti = oi;
-            }
-            p.argval[sm] = best;
-            p.argidx[sm] = besti;
-        }
+    if (lane == 0) {
+        fmisc[64 + warp] = best;
+        imisc[80 + warp] = besti;
     }
     TRACE(TR_HEAD + 1);
+#ifdef MEGA_TRACE
+    if (t == 0)
+        for (int k = 0; k < 5; ++k) {
+            p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_WAIT + k] = twait[k];
+            p.trace[static_cast<size_t>(sm) * TRACE_STRIDE + TR_BUSY + k] = tbusy[k];
+        }
+#endif
     cbar();
     if (t == 0) {
+        for (int w = 1; w < CWARPS; ++w) {
+            const float v = fmisc[64 + w];
+            const int i = imisc[80 + w];
+            if (v > best || (v == best && i < besti)) {
+                best = v;
+                besti = i;
+            }
+        }
+        p.argval[sm] = best;
+        p.argidx[sm] = besti;
         __threadfence();
         const unsigned old = atomicAdd(ctr + C_HEAD * CSTRIDE, 1u);
         if (old == static_cast<unsigned>(p.nsm - 1)) {   // the last block: argmax, next position, next generation
@@ -939,13 +1102,12 @@ std::vector<int64_t> mega_layout(int64_t vocab) {
 }
 
 // One decode step.  token_out/pos_out empty: logits only (token and position unchanged).
-void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed,
-               torch::Tensor norm1, torch::Tensor norm2, torch::Tensor normf, torch::Tensor cosv, torch::Tensor sinv,
-               torch::Tensor kptr, torch::Tensor vptr, torch::Tensor h0, torch::Tensor h1, torch::Tensor qbuf,
-               torch::Tensor attn, torch::Tensor act, torch::Tensor part, torch::Tensor logits, torch::Tensor argval,
-               torch::Tensor argidx, torch::Tensor ctr, torch::Tensor token_in, torch::Tensor pos_in,
-               torch::Tensor token_out, torch::Tensor pos_out, torch::Tensor trace, int64_t gsize, int64_t capacity,
-               double eps,
+void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed, torch::Tensor norm1,
+               torch::Tensor norm2, torch::Tensor normf, torch::Tensor cosv, torch::Tensor sinv, torch::Tensor kptr,
+               torch::Tensor vptr, torch::Tensor h0, torch::Tensor h1, torch::Tensor qkv, torch::Tensor attn,
+               torch::Tensor act, torch::Tensor part, torch::Tensor logits, torch::Tensor argval, torch::Tensor argidx,
+               torch::Tensor ctr, torch::Tensor token_in, torch::Tensor pos_in, torch::Tensor token_out,
+               torch::Tensor pos_out, torch::Tensor trace, int64_t gsize, int64_t capacity, double eps,
                bool write_logits) {
     const int nsm = static_cast<int>(sched_sm.size(0));
     const int vocab = static_cast<int>(embed.size(0));
@@ -961,7 +1123,7 @@ void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed
     check(vptr, at::kLong, NLAYER, "vptr");
     check(h0, at::kHalf, HID, "h0");
     check(h1, at::kHalf, HID, "h1");
-    check(qbuf, at::kHalf, KVH * QPG * HD, "qbuf");
+    check(qkv, at::kHalf, KVH * GROUP_ROWS, "qkv");
     check(attn, at::kHalf, HID, "attn");
     check(act, at::kHalf, FF, "act");
     check(part, at::kFloat, mega_part_floats(), "part");
@@ -977,7 +1139,7 @@ void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed
         check(pos_out, at::kLong, 1, "pos_out");
     }
     TORCH_CHECK(gsize >= 1 && gsize <= MAXG && KVH * gsize <= nsm, "bad group size");
-    TORCH_CHECK(vocab % 2 == 0, "vocab must be even");
+    TORCH_CHECK(vocab % 2 == 0 && vocab / 2 < (1 << TAG_SHIFT), "vocab must be even and below 2^21");
 
     const c10::cuda::CUDAGuard guard(stream.device());
     int dev = 0, sms = 0, coop = 0;
@@ -1004,7 +1166,7 @@ void mega_step(torch::Tensor stream, torch::Tensor sched_sm, torch::Tensor embed
     p.vptr = ptr<long long>(vptr);
     p.h0 = ptr<half>(h0);
     p.h1 = ptr<half>(h1);
-    p.qbuf = ptr<half>(qbuf);
+    p.qkv = ptr<half>(qkv);
     p.attn = ptr<half>(attn);
     p.act = ptr<half>(act);
     p.part = ptr<float>(part);

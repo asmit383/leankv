@@ -90,18 +90,17 @@ class Reference:
 
 
 def roof():
-    """Best device copy of 2 GiB, in TB/s of bytes read plus written."""
+    """Best read of 2 GiB (a float sum), in TB/s: the floor for a kernel that only reads weights."""
     n = 2 * 1024 ** 3
-    a = torch.empty(n, dtype=torch.uint8, device="cuda")
-    b = torch.empty_like(a)
+    a = torch.zeros(n // 4, dtype=torch.float32, device="cuda")
     best = 0.0
     for _ in range(10):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        b.copy_(a)
+        a.sum()
         torch.cuda.synchronize()
-        best = max(best, 2 * n / (time.perf_counter() - t0))
-    del a, b
+        best = max(best, n / (time.perf_counter() - t0))
+    del a
     torch.cuda.empty_cache()
     return best / 1e12
 
@@ -110,38 +109,46 @@ def trace_report(mega):
     """Where the last step's time went (MEGA_TRACE build): per phase the median and the latest SM,
     measured from each layer's first start; and the producer's slot waits (HBM idle on that SM)."""
     nsm = mega.sched_sm.shape[0]
-    tr = mega.trace.view(nsm, 448).cpu().double()
+    from mistral_mega import TRACE_STRIDE
+    EV, HEAD, STALL, PEND, WAIT, BUSY = 13, 13 * 32, 420, 460, 461, 466   # decode_mega.cu TR_*
+    tr = mega.trace.view(nsm, TRACE_STRIDE).cpu().double()
     names = ["layer start", "QKV can start", "QKV rows done", "attn can start", "attn done", "o can start",
-             "o rows done", "gu can start", "gu rows done", "down can start", "down rows done"]
+             "o rows done", "gu can start", "gu rows done", "down can start", "down rows done",
+             "o released"]
     groups = mega.sched_sm[:, 0].cpu()
     start = tr[:, 0].min()
-    end = tr[:, 440].max()
-    print(f"trace: step {(tr[:, 352 + 1].max() - start) / 1e3:.1f} us to the last head row, producer end "
+    end = tr[:, PEND].max()
+    print(f"trace: step {(tr[:, HEAD + 1].max() - start) / 1e3:.1f} us to the last head row, producer end "
           f"{(end - start) / 1e3:.1f} us", flush=True)
     layers = range(4, 28)
     rows = []
     for e, name in enumerate(names):
         rel = []
         for l in layers:
-            col = tr[:, l * 11 + e]
-            base = tr[:, l * 11].min()
+            col = tr[:, l * EV + e]
+            base = tr[:, l * EV].min()
             if e in (1, 2):
                 col = col[groups >= 0]
             if e in (3, 4):
-                col = col[col > 0]
+                col = col[col >= base]   # attending SMs only: the others keep older steps' stamps
                 if len(col) == 0:
                     continue
             rel.append(((col - base).median().item(), (col - base).max().item()))
         if rel:
             med = sum(r[0] for r in rel) / len(rel) / 1e3
             mx = sum(r[1] for r in rel) / len(rel) / 1e3
-            rows.append(f"  {name:15s} median {med:7.2f} us  latest {mx:7.2f} us")
-    layer_us = (tr[:, 27 * 11].min() - tr[:, 4 * 11].min()).item() / 23 / 1e3
+            rows.append(f"  {name:16s} median {med:7.2f} us  latest {mx:7.2f} us")
+    layer_us = (tr[:, 27 * EV].min() - tr[:, 4 * EV].min()).item() / 23 / 1e3
     print(f"trace: layers 4-27, {layer_us:.2f} us per layer; events from the layer's first start:", flush=True)
     print("\n".join(rows), flush=True)
-    stall = tr[:, 400:433].sum(1) / 1e3
+    stall = tr[:, STALL:STALL + 33].sum(1) / 1e3
     print(f"trace: producer slot waits per SM per step: median {stall.median().item():.1f} us, "
           f"max {stall.max().item():.1f} us, min {stall.min().item():.1f} us", flush=True)
+    kinds = ["QKV", "o", "gate/up", "down", "head"]
+    print("trace: consumer (warp 0) per step, median over SMs: " + ", ".join(
+        f"{k} wait {tr[:, WAIT + i].median().item() / 1e3:.1f} / compute {tr[:, BUSY + i].median().item() / 1e3:.1f} us"
+        for i, k in enumerate(kinds)), flush=True)
+
 
 @torch.inference_mode()
 def main():
@@ -155,6 +162,10 @@ def main():
     parser.add_argument("--skip-reference", action="store_true")
     parser.add_argument("--trace", action="store_true",
                         help="MEGA_TRACE build: print where one step's time goes (skips G0)")
+    parser.add_argument("--nowait", action="store_true",
+                        help="MEGA_NOWAIT build (wrong results): time the weight stream and arithmetic alone")
+    parser.add_argument("--cwarps", type=int, default=8, help="consumer warps per block (4, 8, 12 or 16)")
+    parser.add_argument("--ring", type=int, help="ring slots (default: as many as fit)")
     args = parser.parse_args()
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -163,7 +174,7 @@ def main():
                                                  attn_implementation="sdpa").to("cuda").eval()
     gpu = torch.cuda.get_device_properties(0)
     t0 = time.time()
-    mega = install_mega(model, CAPACITY, trace=args.trace)
+    mega = install_mega(model, CAPACITY, trace=args.trace, nowait=args.nowait, cwarps=args.cwarps, ring=args.ring)
     print(f"gpu {gpu.name} sms {gpu.multi_processor_count} ring {mega.ext.mega_ring()} slots "
           f"smem {mega.ext.mega_smem_bytes()} B group {mega.gsize} stream {mega.stream.numel() / 1e9:.3f} GB "
           f"packed in {time.time() - t0:.1f} s", flush=True)
@@ -179,6 +190,27 @@ def main():
                     use_cache=True).logits[:, -1]
         return out.argmax(-1, keepdim=True), prompt.shape[1]
 
+    if args.nowait:
+        # logits mode: the token and position stay as given (the no-wait results are garbage and
+        # their argmax could be any value)
+        t, p = prefill()
+        tok_dev = t.clone()
+        pos_dev = torch.tensor([p], device="cuda")
+        for _ in range(5):
+            mega.logits_step(tok_dev, pos_dev, cache)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        n = 64
+        for _ in range(n):
+            mega.logits_step(tok_dev, pos_dev, cache)
+        torch.cuda.synchronize()
+        us = (time.perf_counter() - t0) * 1e6 / n
+        floor_tb = roof()
+        print(f"nowait: {us:.1f} us/step ({mega.stream.numel() / us / 1e6:.2f} TB/s); read roof {floor_tb:.3f} TB/s "
+              f"-> floor {mega.stream.numel() / floor_tb / 1e6:.1f} us", flush=True)
+        if args.trace:
+            trace_report(mega)
+        return
     # ---- G0: logits and K/V against the PyTorch W4A8 reference ----
     if not args.skip_reference and not args.trace:
         ref = Reference(model)

@@ -15,6 +15,7 @@ NLAYER, HID, FF, KVH, HD = 32, 4096, 14336, 8, 128
 CH_A, CH_D, CH_H, SLOT = 16896, 14784, 16384, 16896
 QKV_CHUNKS, O_CHUNKS, GU_CHUNKS, D_CHUNKS = 96, 512, 3584, 2048
 MAX_RING = 12
+TRACE_STRIDE = 480   # decode_mega.cu MEGA_TRACE words per SM
 
 
 def quantize(W):
@@ -35,11 +36,16 @@ def pack_nibbles(u):
     return (v[:, :, 0] | (v[:, :, 1] << 4)).reshape(n, k // 2)
 
 
+# a 4096-wide row's 32 scales in the order lane l / 4, then unit i (group l / 4 + 8 i), so a lane's
+# four scales are adjacent: slot j holds group (j % 4) * 8 + j // 4
+SCALE_ORDER = torch.tensor([(j % 4) * 8 + j // 4 for j in range(32)])
+
+
 def chunks_a(u, s):
-    """8 rows x 4096 per chunk: int4 rows, then scales as [32 groups][8 rows] fp16."""
+    """8 rows x 4096 per chunk: int4 rows, then each row's scales in SCALE_ORDER (fp16)."""
     c = u.shape[0] // 8
     w = pack_nibbles(u).reshape(c, 16384)
-    sc = s.reshape(c, 8, 32).transpose(1, 2).contiguous().view(torch.uint8).reshape(c, 512)
+    sc = s[:, SCALE_ORDER.to(s.device)].contiguous().view(torch.uint8).reshape(c, 512)
     return torch.cat((w, sc), 1)
 
 
@@ -52,21 +58,17 @@ def chunks_d(u, s):
 
 
 def qkv_rows(g):
-    """KV head g's 768 rows of cat(q, k, v) in chunk order: 4 q heads, k, v; within a head the
-    RoPE pairs (d, d + 64) side by side, 4 pairs per chunk."""
+    """KV head g's 768 rows of cat(q, k, v) in chunk order: q heads 4g..4g+3, k, v."""
     rows = []
     for base in [(4 * g + i) * HD for i in range(4)] + [HID + g * HD, HID + KVH * HD + g * HD]:
-        for c in range(16):
-            for j in range(4):
-                d = 4 * c + j
-                rows += [base + d, base + d + 64]
+        rows += range(base, base + HD)
     return rows
 
 
 def gu_rows():
-    """cat(gate, up) rows in chunk order: gate 4c..4c+3, then up 4c..4c+3."""
-    idx = torch.arange(FF).view(-1, 4)
-    return torch.cat((idx, idx + FF), 1).flatten()
+    """cat(gate, up) rows in chunk order: gate c, up c for c = 4 i .. 4 i + 3 (warps 2j, 2j+1)."""
+    idx = torch.arange(FF)
+    return torch.stack((idx, idx + FF), 1).flatten()
 
 
 def groups(nsm, max_group):
@@ -85,22 +87,26 @@ def groups(nsm, max_group):
 
 def ring_slots(device):
     optin = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
-    fixed = 16896 + 512 + 256
+    fixed = 24576 + 512
     return max(2, min(MAX_RING, (optin - fixed) // (SLOT + 16)))
 
 
 class Mega:
     @torch.no_grad()
-    def __init__(self, model, capacity, trace=False):
+    def __init__(self, model, capacity, trace=False, nowait=False, cwarps=8, ring=None):
         from ext_build import load_ext
         cfg = model.config
         if (cfg.hidden_size, cfg.intermediate_size, cfg.num_hidden_layers, cfg.num_attention_heads,
                 cfg.num_key_value_heads) != (HID, FF, NLAYER, 32, KVH):
             raise ValueError("decode_mega needs Mistral-7B shapes")
         device = model.model.norm.weight.device
-        defines = {"RING": ring_slots(device)}
+        # cwarps consumer warps: each holds one ring slot while it computes, so fewer warps leave
+        # more of the ring for copies in flight
+        defines = {"RING": ring or ring_slots(device), "MEGA_CWARPS": cwarps}
         if trace:   # globaltimer per phase and the producer's slot waits (decode_mega.cu, MEGA_TRACE)
             defines["MEGA_TRACE"] = 1
+        if nowait:   # diagnostic: no hand-off waits, wrong results, stream + arithmetic time only
+            defines["MEGA_NOWAIT"] = 1
         self.ext = load_ext("decode_mega", defines=defines)
         ext = self.ext
         nsm = torch.cuda.get_device_properties(device).multi_processor_count
@@ -140,7 +146,7 @@ class Mega:
         self.cos, self.sin = cos.reshape(capacity, HD).contiguous(), sin.reshape(capacity, HD).contiguous()
         half = dict(dtype=torch.float16, device=device)
         self.h0, self.h1 = torch.zeros(HID, **half), torch.zeros(HID, **half)
-        self.qbuf, self.attn = torch.zeros(KVH * 4 * HD, **half), torch.zeros(HID, **half)
+        self.qkv, self.attn = torch.zeros(KVH * 6 * HD, **half), torch.zeros(HID, **half)
         self.act = torch.zeros(FF, **half)
         self.part = torch.zeros(ext.mega_part_floats(), dtype=torch.float32, device=device)
         self.logits = torch.zeros(vocab, dtype=torch.float32, device=device)
@@ -148,7 +154,7 @@ class Mega:
         self.argidx = torch.zeros(nsm, dtype=torch.int32, device=device)
         self.ctr = torch.zeros(ext.mega_counters(), dtype=torch.int32, device=device)
         self.none = torch.empty(0, dtype=torch.long, device=device)
-        self.trace = torch.zeros(nsm * 448, dtype=torch.long, device=device) if trace else self.none
+        self.trace = torch.zeros(nsm * TRACE_STRIDE, dtype=torch.long, device=device) if trace else self.none
         self.tables = {}
 
     def kv_table(self, cache):
@@ -165,7 +171,7 @@ class Mega:
     def _launch(self, token, pos, cache, token_out, pos_out, write_logits):
         kptr, vptr = self.kv_table(cache)
         self.ext.mega_step(self.stream, self.sched_sm, self.embed, self.norm1, self.norm2,
-                           self.normf, self.cos, self.sin, kptr, vptr, self.h0, self.h1, self.qbuf, self.attn,
+                           self.normf, self.cos, self.sin, kptr, vptr, self.h0, self.h1, self.qkv, self.attn,
                            self.act, self.part, self.logits, self.argval, self.argidx, self.ctr, token, pos,
                            token_out, pos_out, self.trace, self.gsize, self.capacity, self.eps, write_logits)
 
@@ -179,10 +185,10 @@ class Mega:
         self._launch(token.view(1), pos.view(1), cache, token.view(1), pos.view(1), False)
 
 
-def install_mega(model, capacity, trace=False):
+def install_mega(model, capacity, trace=False, nowait=False, cwarps=8, ring=None):
     from transformers import StaticCache
     from transformers.modeling_outputs import CausalLMOutputWithPast
-    mega = Mega(model, capacity, trace)
+    mega = Mega(model, capacity, trace, nowait, cwarps, ring)
     original = model.forward
 
     def forward(input_ids=None, attention_mask=None, position_ids=None, past_key_values=None, inputs_embeds=None,
