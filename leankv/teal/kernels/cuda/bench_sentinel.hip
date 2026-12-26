@@ -87,7 +87,7 @@ __global__ void read_only(int* buf, long long* start, long long* end) {
 
 static double median_us(std::vector<long long>& v) {
     std::sort(v.begin(), v.end());
-    return v[v.size() / 2] * 1e-3;   // s_memrealtime is 100 MHz -> 10 ns ticks
+    return v[v.size() / 2] * 1e-2;   // s_memrealtime is 100 MHz -> 10 ns ticks
 }
 
 int main() {

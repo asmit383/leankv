@@ -41,7 +41,7 @@ def quantize(W):
     q = (Wg / scale).round().clamp(-8, 7).reshape(out, inn)
     u = (q + 8).to(torch.uint8).t().contiguous()
     packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
-    return packed, scale.squeeze(2).t().contiguous().half()      # [K, N/2], [K/128, N]
+    return direct.pack_weights(packed), scale.squeeze(2).t().contiguous().half()   # production layout, [K/128, N]
 
 
 def pair_rows(w):   # mistral_qkv: RoPE's two channels in adjacent outputs
@@ -59,7 +59,7 @@ def make_layer():
 
 def streamed(w, k):
     """Production packed weights -> the ring's page order, and the scales as [N, K/128]."""
-    return stream_ext.stream_pack(direct.pack_weights(w[0]), k), w[1].t().contiguous()
+    return stream_ext.stream_pack(w[0], k), w[1].t().contiguous()
 
 
 inv_freq = 1.0 / (1e6 ** (torch.arange(0, 128, 2, device="cuda").float() / 128))
@@ -83,12 +83,16 @@ def reference(h, w, keys, values):
     return direct.sparse_int4_gemv(g, *w["dn"], 0.0, h2)
 
 
+alive = []   # the table holds raw pointers, so the packed weights must outlive it
+
+
 def table(ws, caches):
     zero = torch.zeros(len(ws), 4)
     qkv = [streamed(w["qkv"], 4096) for w in ws]
     o = [streamed(w["o"], 4096) for w in ws]
     gu = [streamed(w["gu"], 4096) for w in ws]
     dn = [streamed(w["dn"], 14336) for w in ws]
+    alive.append((qkv, o, gu, dn))
     return stream_ext.pack_stream_layers(
         [x[0] for x in qkv], [x[1] for x in qkv], [x[0] for x in o], [x[1] for x in o],
         [x[0] for x in gu], [x[1] for x in gu], [x[0] for x in dn], [x[1] for x in dn],
@@ -195,7 +199,7 @@ b.record()
 torch.cuda.synchronize()
 per_layer = a.elapsed_time(b) * 1000 / args.replays / L
 print(f"{L} layers, one launch each, in a graph: {per_layer:6.2f} us per layer "
-      f"({1e6 / per_layer:.0f} tok/s if the head and misc are free)")
+      f"({1e6 / per_layer / 32:.0f} tok/s if the head and misc are free)")
 
 
 def ref_chain():

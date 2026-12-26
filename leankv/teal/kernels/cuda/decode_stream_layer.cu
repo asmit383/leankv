@@ -97,7 +97,8 @@ constexpr unsigned NAN32 = 0x7FC00000u;           // fp32 NaN, the sentinel for 
 
 // AUX fields: STREAM (nt) marks the weights, read once per token; COHERENT (sc0 sc1)
 // bypasses the per-XCD L2 for data written and read inside a launch; POLL adds the
-// volatile bit so the compiler cannot hoist a sentinel load out of its retry loop.
+// volatile bit.  That bit alone does not stop clang from hoisting a sentinel load out of its
+// retry loop (bench_handoff.hip hung on exactly that), so ld32/ld128 add a compiler barrier.
 constexpr int STREAM = 2, COHERENT = 1 | 16, POLL = COHERENT | (1u << 31);
 
 // ---- buffer memory ------------------------------------------------------------------------
@@ -108,11 +109,13 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t rsrc(const void* base) {
 template <int AUX>
 __device__ __forceinline__ uint4 ld128(const void* base, int off) {
     using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+    if ((unsigned)AUX >> 31) asm volatile("" ::: "memory");   // a poll: see POLL
     const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc(base), off, 0, AUX);
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 template <int AUX>
 __device__ __forceinline__ unsigned ld32(const void* base, int off) {
+    if ((unsigned)AUX >> 31) asm volatile("" ::: "memory");   // a poll: see POLL
     return __builtin_amdgcn_raw_buffer_load_b32(rsrc(base), off, 0, AUX);
 }
 template <int AUX>
@@ -488,13 +491,17 @@ stream_layer_kernel(LayerRun S, int layer) {
     // space (the form bench_w4a8_stream.hip uses).
     auto issue = [&](Ring& R) {
         if (R.issued >= R.total) return;
-        const int slot = R.slot(), wo = R.woff(), so = R.soff();
+        // The pointer is the page's start for every lane: the hardware adds the lane's own 16 bytes.  A
+        // pointer that differs per lane makes the compiler issue the load once per lane (64 loads a
+        // page), which also breaks the vmcnt arithmetic of Ring::step().
+        const int wv = __builtin_amdgcn_readfirstlane(R.wave);
+        const int slot = __builtin_amdgcn_readfirstlane(R.slot()), wo = R.woff(), so = R.soff();
         __builtin_amdgcn_raw_ptr_buffer_load_lds(
-            R.wd, (__attribute__((address_space(3))) void*)&ring_all[R.wave][slot][R.lane], 16, (unsigned)wo, 0, 0,
+            R.wd, (__attribute__((address_space(3))) void*)&ring_all[wv][slot][0], 16, (unsigned)wo, 0, 0,
             STREAM);
         if (R.lane < 2)
             __builtin_amdgcn_raw_ptr_buffer_load_lds(
-                R.sd, (__attribute__((address_space(3))) void*)&sring_all[R.wave][slot][R.lane * 8], 16,
+                R.sd, (__attribute__((address_space(3))) void*)&sring_all[wv][slot][0], 16,
                 (unsigned)(so + R.lane * 16), 0, 0, STREAM);
         R.next();
     };
