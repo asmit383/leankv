@@ -28,7 +28,7 @@ GS, CAP, POS, L = 128, 256, 200, args.layers
 torch.manual_seed(0)
 direct = load_ext("sparse_int4_ext_wave64_direct", 64)
 attention = load_ext("decode_attention")
-stream_ext = load_ext("decode_stream_layer", defines={"DEPTH": args.depth or 4, "NOWAIT": int(args.nowait)})
+stream_ext = load_ext("decode_stream_layer", defines={"DEPTH": args.depth or 16, "NOWAIT": int(args.nowait)})
 
 
 def quantize(W):

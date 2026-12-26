@@ -10,7 +10,8 @@
 //   gate/up  28672 rows  post-attention RMSNorm + W4A8 + SiLU(gate)*up -> g
 //   down      4096 rows  W4A8 over 14336 + residual -> h
 //
-// Weights stream through a window of DEPTH pages per wave, held in registers.
+// Weights are held in registers and loaded while a phase waits for its input: all pages of QKV, o
+// and down, and a sliding window of DEPTH pages (of 28 per wave) of gate/up.
 //
 // Hand-offs.  QKV -> attention is by value: q and the new K/V row start as fp16 NaN and the head's
 // workgroup polls exactly the bytes it needs.  The four that go to every workgroup (attention -> o,
@@ -49,10 +50,10 @@ constexpr int GROUP = 128;                        // weights' scale group
 constexpr int WAVES = 8, THREADS = WAVES * 64;    // one workgroup: 8 waves, 512 threads
 constexpr int BLOCKS = 256;                       // one workgroup per CU
 constexpr int PAGE = 1024;                        // bytes of int4 one wave reads at once (2048 K)
-// Loads in flight decide what a hand-off costs (bench_handoff.hip: 2.4 us behind an empty queue,
-// 6.2 behind 4 pages per wave, 25 behind 15), and 3-4 pages per wave already saturate HBM.
+// Loads in flight slow a hand-off that is waited on beside them (bench_handoff.hip), and pages not
+// yet loaded when the wait ends cost stream time: 8 pages 48.0 us per layer, 16 45.0, 24 45.3.
 #ifndef DEPTH
-#define DEPTH 4                                   // pages in flight per wave, held in registers
+#define DEPTH 16                                  // gate/up pages in flight per wave, held in registers
 #endif
 #ifndef NOWAIT
 #define NOWAIT 0                                  // 1: no hand-off waits; wrong results, times the stream alone
@@ -93,6 +94,11 @@ __device__ __forceinline__ void st32(void* base, int off, unsigned v) {
 template <int AUX>
 __device__ __forceinline__ void st16(void* base, int off, unsigned short v) {
     __builtin_amdgcn_raw_buffer_store_b16(v, rsrc(base), off, 0, AUX);
+}
+template <int AUX>
+__device__ __forceinline__ void st128(void* base, int off, const uint4& v) {
+    using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
+    __builtin_amdgcn_raw_buffer_store_b128(u32x4{v.x, v.y, v.z, v.w}, rsrc(base), off, 0, AUX);
 }
 
 __device__ __forceinline__ bool isnan16(unsigned v) {
@@ -231,39 +237,50 @@ __device__ __forceinline__ void prepare(const half* src, const half* norm, float
 }
 
 // ---- a wave's rows of one projection ------------------------------------------------------
-// DEPTH pages in flight, in registers.  Everything is unrolled so every index is a constant: a
-// run-time index would put the arrays in scratch, whose accesses share vmcnt with the weight
-// loads and would drain them on every page.  weights and scales point at this wave's first row.
-template <int ROWS, int PAGES>
-__device__ __forceinline__ void stream_rows(const int8_t* weights, const half* scales, const Act<PAGES>& act,
-                                            float (&out)[ROWS]) {
-    constexpr int TOTAL = ROWS * PAGES, GP = PAGES * 16;
-    const int lane = threadIdx.x & 63;
-    const auto wd = rsrc(weights), sd = rsrc(scales);
+// A window of WINDOW pages in registers.  start() loads the first WINDOW pages and returns, so a
+// phase's weights arrive while it waits for its input; run() consumes the rows and refills.
+// Everything is unrolled so every index is a constant: a run-time index would put the arrays in
+// scratch, whose accesses share vmcnt with the weight loads and would drain them on every page.
+// weights and scales point at this wave's first row.
+template <int ROWS, int PAGES, int WINDOW>
+struct Rows {
+    static constexpr int TOTAL = ROWS * PAGES, GP = PAGES * 16;
+    static_assert(WINDOW >= 1 && WINDOW <= TOTAL, "a window of the phase's pages");
     using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
-    u32x4 w[DEPTH];
-    unsigned short sc[DEPTH];
-    auto load = [&](int j) {
-        w[j % DEPTH] = __builtin_amdgcn_raw_buffer_load_b128(wd, lane * 16, j * PAGE, STREAM);
-        sc[j % DEPTH] = __builtin_amdgcn_raw_buffer_load_b16(sd, (lane >> 2) * 2, ((j / PAGES) * GP + (j % PAGES) * 16) * 2, STREAM);
-    };
-#pragma unroll
-    for (int j = 0; j < DEPTH && j < TOTAL; ++j) load(j);
-#pragma unroll
-    for (int r = 0; r < ROWS; ++r) out[r] = 0.f;
-#pragma unroll
-    for (int j = 0; j < TOTAL; ++j) {
-        const u32x4 c = w[j % DEPTH];
-        const float s = __half2float(__ushort_as_half(sc[j % DEPTH]));
-        if (j + DEPTH < TOTAL) load(j + DEPTH);
-        const int q = j % PAGES;
-        out[j / PAGES] += (float)page_dot(make_uint4(c[0], c[1], c[2], c[3]), act.q + 8 * q, act.sum[q]) * (act.scale[q] * s);
+    const int8_t* weights;
+    const half* scales;
+    u32x4 w[WINDOW];
+    unsigned short sc[WINDOW];
+
+    __device__ __forceinline__ void load(int j) {
+        const int lane = threadIdx.x & 63;
+        w[j % WINDOW] = __builtin_amdgcn_raw_buffer_load_b128(rsrc(weights), lane * 16, j * PAGE, STREAM);
+        sc[j % WINDOW] = __builtin_amdgcn_raw_buffer_load_b16(rsrc(scales), (lane >> 2) * 2,
+                                                              ((j / PAGES) * GP + (j % PAGES) * 16) * 2, STREAM);
     }
+    __device__ __forceinline__ void start(const int8_t* first_weights, const half* first_scales) {
+        weights = first_weights;
+        scales = first_scales;
 #pragma unroll
-    for (int o = 32; o > 0; o /= 2)   // all rows' wave reductions overlap
+        for (int j = 0; j < WINDOW; ++j) load(j);
+    }
+    __device__ __forceinline__ void run(const Act<PAGES>& act, float (&out)[ROWS]) {
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) out[r] += __shfl_xor(out[r], o, 64);
-}
+        for (int r = 0; r < ROWS; ++r) out[r] = 0.f;
+#pragma unroll
+        for (int j = 0; j < TOTAL; ++j) {
+            const u32x4 c = w[j % WINDOW];
+            const float s = __half2float(__ushort_as_half(sc[j % WINDOW]));
+            if (j + WINDOW < TOTAL) load(j + WINDOW);
+            const int q = j % PAGES;
+            out[j / PAGES] += (float)page_dot(make_uint4(c[0], c[1], c[2], c[3]), act.q + 8 * q, act.sum[q]) * (act.scale[q] * s);
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o /= 2)   // all rows' wave reductions overlap
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) out[r] += __shfl_xor(out[r], o, 64);
+    }
+};
 
 // ---- attention: one workgroup per query head ----------------------------------------------
 // Each wave takes every eighth visible position with an online softmax (max, sum, 2 dims of
@@ -434,6 +451,16 @@ constexpr int MAX_COUNT = 32;  // layers per launch: a slot is used once in a la
 static_assert(SLOTS > MAX_COUNT, "no hand-off address is rewritten within a launch");
 constexpr int KV_FRESH = KV_HEADS * 2 * DIM;
 
+// The arrival flags: 32 workgroups' words share a 128-byte line and a kind's eight lines lie
+// FLAG_STRIDE apart, so that 256 workgroups polling all of them do not queue at one memory channel.
+#ifndef FLAG_STRIDE
+#define FLAG_STRIDE 512   // 4608 and 16896 measured slower
+#endif
+static_assert(FLAG_STRIDE >= 4 * 128 && FLAG_STRIDE % 128 == 0, "four kinds of flags per stride");
+__device__ __forceinline__ int flag_offset(int kind, int block) {
+    return (block >> 5) * FLAG_STRIDE + kind * 128 + (block & 31) * 4;
+}
+
 struct LayerRun {
     const LayerArgs* layers;
     int first, count;
@@ -442,7 +469,7 @@ struct LayerRun {
     int capacity; float eps;
     half* q_buf; half* kv_fresh; half* attn_buf; half* h2_buf; half* g_buf; half* h_buf;   // [SLOTS][...]
     unsigned* epoch;   // the last tag used
-    unsigned* flags;   // [4][256]: the last tag for which workgroup b finished attention, o_proj, gate/up, down
+    unsigned* flags;   // at flag_offset(kind, b): the last tag for which workgroup b finished attention, o_proj, gate/up, down
     // optional, 24 per workgroup (100 MHz), of the launch's layer count / 2: [phase * 3 + {start, input
     // staged, rows done}]; attention has {start, inputs arrived, scanned}; [15 + kind] the await of
     // hand-off `kind` returned, [19 + kind] its rows were acknowledged by memory
@@ -454,6 +481,7 @@ struct alignas(16) ProjShared {
     int qsum[FF / 32];       // sum(q) per 32-value half-split
     float ascale[FF / 64];   // s = max|x| / 127 per 64-value split
     float ss[WAVES];
+    alignas(16) half rows[64];   // this workgroup's outputs of o, gate/up (56) or down, stored 16 bytes at a time
     float rowval[24];        // QKV: this workgroup's 24 output rows, for the RoPE epilogue
 };
 // `whole_cu` makes the block larger than half of a CU's 160 KB, so every CU holds one workgroup
@@ -481,19 +509,19 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     };
 
     // Hand-offs to every workgroup: each producer raises one word once its rows are acknowledged by
-    // memory, one wave of each consumer polls the 1 KB of words.
+    // memory, one wave of each consumer polls all 256 words.
     auto arrive = [&](int kind) {
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         __syncthreads();
         stamp(19 + kind);
-        if (tid == 0) st32<COHERENT>(S.flags, (kind * BLOCKS + blockIdx.x) * 4, tag);
+        if (tid == 0) st32<COHERENT>(S.flags, flag_offset(kind, blockIdx.x), tag);
     };
     auto await = [&](int kind, int producers, unsigned value) {
         if (wave == 0 && !NOWAIT) {
             for (bool wait = true; wait;) {
                 wait = false;
                 if (lane * 4 < producers) {
-                    const uint4 v = ld128<POLL>(S.flags, (kind * BLOCKS + 4 * lane) * 4);
+                    const uint4 v = ld128<POLL>(S.flags, flag_offset(kind, 4 * lane));
                     wait = v.x != value || v.y != value || v.z != value || v.w != value;
                 }
             }
@@ -505,6 +533,22 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     stamp(0);
     OldRows old;   // these do not depend on the layer before
     if (blockIdx.x < HEADS) load_rows(old, W.keys, W.values, S.capacity, (int)*S.slot, blockIdx.x);
+    // The new rows' RoPE factors (one row pair per thread) and position, also before the stream.
+    const int n0 = blockIdx.x * 24 + 2 * tid, pos = (int)*S.position, slot = (int)*S.slot;
+    half c = __float2half(0.f), s = c;
+    if (tid < 12 && n0 < 5120) {
+        c = S.cos[pos * DIM + (n0 % DIM) / 2];
+        s = S.sin[pos * DIM + (n0 % DIM) / 2];
+    }
+    // The workgroup's n outputs, collected in sh.proj.rows: 2-byte stores of a vector take 4-8 us to
+    // be acknowledged by memory.
+    auto store_rows = [&](half* out, int n) {
+        __syncthreads();
+        if (tid < n / 8)
+            st128<COHERENT>(out, (blockIdx.x * n + 8 * tid) * 2, *reinterpret_cast<const uint4*>(sh.proj.rows + 8 * tid));
+    };
+    Rows<3, PAGES4, 3 * PAGES4> qkv;
+    qkv.start(W.qkv_w + (size_t)g0 * 3 * 2048, W.qkv_s + (size_t)g0 * 3 * GPROW4);
     if (index > 0) await(3, BLOCKS, tag - 1);
 
     // Every workgroup is done with the slot before this one: reset its sentinels.  It is next used
@@ -526,7 +570,7 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
                                      sh.proj.ss, act);
         float out[3];
         stamp(1);
-        stream_rows<3, PAGES4>(W.qkv_w + (size_t)g0 * 3 * 2048, W.qkv_s + (size_t)g0 * 3 * GPROW4, act, out);
+        qkv.run(act, out);
         stamp(2);
         if (lane == 0) {
 #pragma unroll
@@ -535,20 +579,16 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
         __syncthreads();
         // RoPE + KV write for this workgroup's 24 output rows (12 pairs), one pair per thread
         if (tid < 12) {
-            const int n0 = blockIdx.x * 24 + 2 * tid;
-            const int pos = (int)*S.position, slot = (int)*S.slot;
             const half a0 = __float2half(sh.proj.rowval[2 * tid]);
             const half b0 = __float2half(sh.proj.rowval[2 * tid + 1]);
             if (n0 < HIDDEN) {   // query, no residual
                 const int h = n0 / DIM, d = (n0 % DIM) / 2;
-                const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
                 const half u = __hsub(mul16(a0, c), mul16(b0, s));
                 const half v = __hadd(mul16(b0, c), mul16(a0, s));
                 st16<COHERENT>(q_buf, (h * DIM + d) * 2, __half_as_ushort(u));
                 st16<COHERENT>(q_buf, (h * DIM + d + 64) * 2, __half_as_ushort(v));
             } else if (n0 < 5120) {   // key: the cache and this launch's fresh row
                 const int rel = n0 - 4096, kh = rel / DIM, d = (rel % DIM) / 2;
-                const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
                 const half u = __hsub(mul16(a0, c), mul16(b0, s));
                 const half v = __hadd(mul16(b0, c), mul16(a0, s));
                 const int base = (kh * S.capacity + slot) * DIM;
@@ -581,20 +621,22 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     stamp(6);
     {
         const int row0 = 2 * g0;
+        const unsigned residual = lane == 0 ? ld32<COHERENT>(h_in, row0 * 2) : 0u;
         Act<PAGES4> act;
+        Rows<2, PAGES4, 2 * PAGES4> o;
+        o.start(W.o_w + (size_t)row0 * 2048, W.o_s + (size_t)row0 * GPROW4);
         await(0, HEADS, tag);
         prepare<HIDDEN, false>(attn_buf, nullptr, 0.f, W.t_o, sh.proj.act_q, sh.proj.qsum,
                                      sh.proj.ascale, sh.proj.ss, act);
         float out[2];
         stamp(7);
-        stream_rows<2, PAGES4>(W.o_w + (size_t)row0 * 2048, W.o_s + (size_t)row0 * GPROW4, act, out);
+        o.run(act, out);
         stamp(8);
         if (lane == 0) {
-            const unsigned hin = ld32<COHERENT>(h_in, row0 * 2);
-            const half y0 = __hadd(__float2half(out[0]), h_lo(hin));
-            const half y1 = __hadd(__float2half(out[1]), h_hi(hin));
-            st32<COHERENT>(h2_buf, row0 * 2, pack_h(y0, y1));
+            sh.proj.rows[2 * wave] = __hadd(__float2half(out[0]), h_lo(residual));
+            sh.proj.rows[2 * wave + 1] = __hadd(__float2half(out[1]), h_hi(residual));
         }
+        store_rows(h2_buf, 2 * WAVES);
         arrive(1);
     }
 
@@ -603,12 +645,14 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     {
         const int row0 = 14 * g0;
         Act<PAGES4> act;
+        Rows<14, PAGES4, DEPTH> gu;
+        gu.start(W.gu_w + (size_t)row0 * 2048, W.gu_s + (size_t)row0 * GPROW4);
         await(1, BLOCKS, tag);
         prepare<HIDDEN, true>(h2_buf, W.post_norm, S.eps, W.t_gu, sh.proj.act_q, sh.proj.qsum,
                                     sh.proj.ascale, sh.proj.ss, act);
         float out[14];
         stamp(10);
-        stream_rows<14, PAGES4>(W.gu_w + (size_t)row0 * 2048, W.gu_s + (size_t)row0 * GPROW4, act, out);
+        gu.run(act, out);
         stamp(11);
         if (lane == 0) {
 #pragma unroll
@@ -617,9 +661,10 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
                 const half up = __float2half(out[2 * i + 1]);
                 const float x = __half2float(gate);
                 const half act = __float2half(x / (1.f + expf(-x)));
-                st16<COHERENT>(g_buf, (row0 / 2 + i) * 2, __half_as_ushort(__hmul(act, up)));
+                sh.proj.rows[7 * wave + i] = __hmul(act, up);
             }
         }
+        store_rows(g_buf, 7 * WAVES);
         arrive(2);
     }
 
@@ -627,20 +672,22 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     stamp(12);
     {
         const int row0 = 2 * g0;
+        const unsigned residual = lane == 0 ? ld32<COHERENT>(h2_buf, row0 * 2) : 0u;
         Act<PAGESF> act;
+        Rows<2, PAGESF, 2 * PAGESF> dn;
+        dn.start(W.dn_w + (size_t)row0 * 7168, W.dn_s + (size_t)row0 * GPROWF);
         await(2, BLOCKS, tag);
         prepare<FF, false>(g_buf, nullptr, 0.f, W.t_dn, sh.proj.act_q, sh.proj.qsum, sh.proj.ascale,
                                  sh.proj.ss, act);
         float out[2];
         stamp(13);
-        stream_rows<2, PAGESF>(W.dn_w + (size_t)row0 * 7168, W.dn_s + (size_t)row0 * GPROWF, act, out);
+        dn.run(act, out);
         stamp(14);
         if (lane == 0) {
-            const unsigned h2 = ld32<COHERENT>(h2_buf, row0 * 2);
-            const half y0 = __hadd(__float2half(out[0]), h_lo(h2));
-            const half y1 = __hadd(__float2half(out[1]), h_hi(h2));
-            st32<COHERENT>(h_out, row0 * 2, pack_h(y0, y1));
+            sh.proj.rows[2 * wave] = __hadd(__float2half(out[0]), h_lo(residual));
+            sh.proj.rows[2 * wave + 1] = __hadd(__float2half(out[1]), h_hi(residual));
         }
+        store_rows(h_out, 2 * WAVES);
         if (!last) arrive(3);
     }
 }
@@ -743,11 +790,11 @@ torch::Tensor pack_stream_layers(std::vector<torch::Tensor> qkv_w, std::vector<t
 }
 
 // scratch layout (bytes), SLOTS copies each: q 8 KB | new K/V row 4 KB | attention 8 KB | h2 8 KB |
-// g 28 KB | h 8 KB; then 4 KB of flags
+// g 28 KB | h 8 KB; then the flags
 constexpr int64_t S_Q = 0, S_KV = S_Q + (int64_t)SLOTS * HIDDEN * 2, S_ATTN = S_KV + (int64_t)SLOTS * KV_FRESH * 2,
                   S_H2 = S_ATTN + (int64_t)SLOTS * HIDDEN * 2, S_G = S_H2 + (int64_t)SLOTS * HIDDEN * 2,
                   S_H = S_G + (int64_t)SLOTS * FF * 2, S_FLAGS = S_H + (int64_t)SLOTS * HIDDEN * 2,
-                  S_END = S_FLAGS + 4 * BLOCKS * 4;
+                  S_END = S_FLAGS + 8 * FLAG_STRIDE;
 
 int64_t stream_scratch_bytes() { return S_END; }
 
