@@ -239,13 +239,14 @@ print(f"attention (32 workgroups, med/max): start {at[:, 3].median():.2f}/{at[:,
       f"stored {at[:, 19].median():.2f}/{at[:, 19].max():.2f}")
 for kind, (name, staged) in enumerate((("attention -> o", 7), ("o -> gate/up", 10), ("gate/up -> down", 13))):
     made = (at if kind == 0 else st)[:, 19 + kind].max()   # the last producer's rows are in memory
-    seen, ready = st[:, 15 + kind], st[:, staged]
+    users = st[32:] if kind == 1 else st   # the attention workgroups take no gate/up rows
+    seen, ready = users[:, 15 + kind], users[:, staged]
     print(f"{name:16s} last rows in memory {made:6.2f}, flags seen +{(seen - made).median():.2f}/+{(seen - made).max():.2f}, "
           f"input staged +{(ready - seen).median():.2f}/+{(ready - seen).max():.2f}")
 names, mb = ["QKV", "attention", "o_proj", "gate/up", "down"], [13.0, 0, 8.7, 60.6, 30.3]
 print("phase      start med/max   staged med/max   rows done med/max   stream")
 for i, n in enumerate(names):
-    rows = st[:32] if n == "attention" else st
+    rows = st[:32] if n == "attention" else st[32:] if n == "gate/up" else st
     c = [rows[:, 3 * i + k] for k in range(3)]
     if n == "attention":
         print(f"{n:9s} {c[0].median():6.2f} {c[0].max():6.2f}")
