@@ -1,8 +1,12 @@
 # One launch for all 32 layers: the persistent decoder kernel
 
-Status: **correct, not yet faster.** The current version runs every phase of every layer in one ordinary launch ordered by block index (below): 58.6 µs per layer against 57.6 µs for the five-kernel path on the same box, so it is not wired into decode. Code: [`decode_layer.cu`](../leankv/teal/kernels/cuda/decode_layer.cu), test and timing: [`test_decode_layer.py`](../leankv/teal/kernels/cuda/test_decode_layer.py).
+Status: **the third version is faster.** [`decode_stream_layer.cu`](../leankv/teal/kernels/cuda/decode_stream_layer.cu) runs all 32 layers in one launch at 44.2 µs per layer against 54.3 for five kernels, and takes decode from 563.1 to **663.6 tokens/s** ([results](mi350x.md#all-32-layers-in-one-launch-26-december)).
 
-## Current version: one launch ordered by block index
+This page records the two versions before it. Neither was faster than five kernels per layer, so neither is wired into decode. Code of the second: [`decode_layer.cu`](../leankv/teal/kernels/cuda/decode_layer.cu), test and timing: [`test_decode_layer.py`](../leankv/teal/kernels/cuda/test_decode_layer.py).
+
+## Second version: one launch ordered by block index
+
+58.6 µs per layer against 57.6 µs for the five-kernel path on the same box.
 
 Blocks are laid out phase after phase, layer after layer (QKV 384, attention 32, o_proj 256, gate/up 896, down 896 per layer). A block issues its weight loads, then waits until the previous phase is complete, and only ever waits on lower-indexed blocks, which the hardware dispatches first, so there is no grid barrier and no deadlock. Completion is a two-level counter (64 sub-counters on separate lines, then one) whose finisher writes 16 copies of a done flag 4 KB apart; nothing is reset between tokens.
 
@@ -11,7 +15,7 @@ Blocks are laid out phase after phase, layer after layer (QKV 384, attention 32,
 - Where the 58.6 µs go, from the last block of one phase to the end of the next: QKV 8.1, attention 11.0, o_proj 5.5, gate/up 20.2, down 13.5. Each hand-off itself is 1.1 to 2.9 µs. The kernel uses 161 VGPRs (3 waves per SIMD), so too few later blocks are resident to have their weights in flight when a phase starts; gate/up and down then stream at 3 and 2.2 TB/s.
 - Next: fewer registers (more resident blocks), and attention split over more blocks.
 
-## Earlier version: persistent workgroups with grid barriers
+## First version: persistent workgroups with grid barriers
 
 ## Why
 
@@ -50,8 +54,8 @@ Correctness: one layer matches the five-kernel path (output relative error 2.4e-
 
 Prefetching a phase into registers fills all 256 VGPRs and the compiler spills. The likely cost, read from the ISA rather than a profiler: a spill reload waits behind every weight load issued before it, because vector loads return in order, so the prefetch delays the very instruction that needs it.
 
-## Next
+## What the third version did about it
 
-- Stage prefetched weights in a 48–64 KB shared-memory ring per compute unit with `buffer_load_lds`, the way Hazy Research's Llama-1B megakernel pages shared memory, so registers hold one split at a time. Covering a 1.5 µs barrier at 5.3 TB/s needs about 31 KB in flight per compute unit.
-- Replace grid barriers with values tagged by step, as SGLang's AMD monokernels do, so a consumer waits only for the inputs it reads.
-- Find the 6.5e-2 mismatch of the 32-layer chain.
+- Prefetched weights stay in registers, but only 16 of gate/up's 28 pages per wave are loaded ahead. That leaves three spilled registers per lane.
+- Grid barriers became flags, so a consumer waits only for the inputs it reads.
+- Its own 32-layer chain also differs from the five-kernel chain, and there the cause is rounding: changing the five-kernel path's attention output by ±1 fp16 step moves its layer output by 1.2e-2 with the test's random weights. On the real model the perplexity difference is 0.006. The 6.5e-2 mismatch of the first version was not traced separately.
