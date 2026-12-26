@@ -1,68 +1,37 @@
-// decode_stream_layer.cu — one Mistral-7B decoder layer per launch, batch 1, W4A8.
+// decode_stream_layer.cu -- Mistral-7B's decoder layers in one persistent launch, batch 1, W4A8.
 //
-// The layer is the E1 stream shape of bench_w4a8_stream.hip (32 KB of int4 weights per
-// tile, a 16-page (16 KB) LDS ring per wave, 128-bit `buffer_load_lds`, the lane's 64
-// activations held in registers, one `ds_read_b128` per page) driven by
-// sentinel-in-the-payload hand-offs (bench_sentinel.hip) instead of arrival counters.
-//
-//   256 workgroups x 8 waves, one workgroup per CU.  Every workgroup runs every phase in
-//   the layer's dependency order; a phase's output rows are divided exactly over the 2048
-//   waves (QKV 3 rows/wave, o 2, gate/up 14, down 2), so no workgroup is idle in any phase.
+// 256 workgroups x 8 waves, one workgroup per CU, run `count` consecutive layers.  Every workgroup
+// walks every phase in dependency order; a phase's output rows are divided exactly over the 2048
+// waves (QKV 3 rows per wave, o 2, gate/up 14, down 2):
 //
 //   QKV       6144 rows  input RMSNorm + W4A8 + RoPE + the new K/V row
-//   attention 32 heads   4 workgroups per head over the visible positions
+//   attention 32 heads   one workgroup per head over the visible positions
 //   o_proj    4096 rows  W4A8 + residual -> h2
 //   gate/up  28672 rows  post-attention RMSNorm + W4A8 + SiLU(gate)*up -> g
-//   down      4096 rows  W4A8 over 14336 + residual -> h_out
+//   down      4096 rows  W4A8 over 14336 + residual -> h
 //
-// Hand-offs are values, not flags.  Every buffer a phase writes and a later phase reads is
-// filled with the fp16 NaN sentinel; the consumer loads exactly the bytes it will use and
-// retries while any of them is still NaN, so it waits only for its own inputs and never for
-// a phase.  One layer has four of them, because its dependency chain has four edges:
+// Weights stream through a window of DEPTH pages per wave, held in registers.
 //
-//   QKV -> attention        q_buf, kv_fresh (the new K/V row)
-//   attention -> o_proj     attn_buf
-//   o_proj -> gate/up       h2_buf
-//   gate/up -> down         g_buf
+// Hand-offs.  QKV -> attention is by value: q and the new K/V row start as fp16 NaN and the head's
+// workgroup polls exactly the bytes it needs.  The four that go to every workgroup (attention -> o,
+// o -> gate/up, gate/up -> down, down -> the next layer) are by flag: a producer raises one word when
+// memory has acknowledged its rows, a consumer polls the words and then reads the rows through its
+// XCD's L2.
 //
-// Three is the count for the *cross-layer* wavefront (QKV+gate/up of adjacent layers in one
-// group), not for one layer: gate/up needs h2 = h + o(attn), so no schedule can start it
-// before attention and o have finished.  This kernel is the body of that wavefront; run it
-// once per layer and the layer boundary is a launch, as in the 1400 plan's K1/K2.
+// The L2s of the eight XCDs are not coherent, so an address read through one must not be rewritten
+// within a launch.  Hand-off buffers are therefore a ring of SLOTS copies, one per layer executed
+// (at most 32 per launch); a launch boundary invalidates the L2s.  Every layer has a tag, a counter
+// that never restarts (`epoch` holds the last one used): the flags hold tags and the slot is
+// tag % SLOTS.  Each layer resets the NaN sentinels of the slot before it, whose readers are done.
 //
-// The buffers come in two copies and the kernel rotates them on a device-side epoch: a
-// launch writes copy `e & 1` and resets copy `(e ^ 1) & 1`, which the *previous* launch
-// finished with (launches on one stream are ordered), so no reset is ever on the critical
-// path and no reset can race a reader.  The epoch is read by every workgroup in its first
-// instructions and advanced by workgroup 0 at the end; workgroup 0 cannot reach the end
-// before every other workgroup has produced the values it consumes (its down phase polls
-// their gate/up output), so every workgroup has read the epoch before it is advanced.
+// Deadlock freedom: the grid is the CU count and the block needs more than half a CU's LDS, so every
+// workgroup is resident from the first cycle; the phase graph is acyclic and walked in order.
 //
-// Deadlock freedom: the grid is exactly the CU count and the block needs 157 KB of LDS, so
-// every workgroup is resident from the first cycle; a consumer therefore always has its
-// producer resident.  The dependency graph above is acyclic and each workgroup walks it in
-// order, so no cycle of waits exists.
-//
-// Arithmetic is the production W4A8 of sparse_int4_ext_wave64_direct.cu: int4 weights with
-// an fp16 scale per 128 inputs, activations quantized to int8 per 64-row split
-// (s = max|x| / 127, TEAL threshold first), `v_dot4_i32_i8`, sum((n - 8) q) = acc - 8 sum(q),
-// RMSNorm with LlamaRMSNorm's fp16 roundings, RoPE with both products at fp16, residual in
-// o_proj/down, SiLU(gate)*up in the gate/up epilogue.
-//
-// The weight tensor is the production pack_weights layout permuted once at load into the
-// page order the ring wants (stream_pack): each 16-byte unit (one output, 32 K values, low
-// nibble = the first four, high nibble = the next four) is moved, never rewritten, so the
-// quantization, the nibble order and the scales are the production ones.  The permutation is
-// checked against the original int4 matrix in test_decode_stream_layer.py's shape table.
-//
-// Expected: QKV 3.0 + attention 2 + o 2.5 + gate/up 10 + down 6.5 us = 24 us per layer on
-// MI350X at the 6.35 TB/s E1 stream rate (109 MB of weights + 3.4 MB of scales + 13 MB of
-// re-read activation vectors); 22 us needs the staged vector re-reads and the four ~1.4 us
-// hand-offs to be hidden, which is the next measurement.
-//
-//   hipcc -O3 --offload-arch=gfx950 -std=c++17 ... (build with test_decode_stream_layer.py,
-//   which calls ext_build.load_ext("decode_stream_layer")); -DRING=15 if the 157 KB static
-//   allocation does not fit.
+// Arithmetic is the production W4A8 of sparse_int4_ext_wave64_direct.cu: int4 weights with an fp16
+// scale per 128 inputs, activations quantized to int8 per 64-value split (s = max|x| / 127, TEAL
+// threshold first), v_dot4_i32_i8, sum((n - 8) q) = acc - 8 sum(q), RMSNorm with LlamaRMSNorm's fp16
+// roundings, RoPE with both products at fp16.  The weights are the production pack_weights bytes,
+// permuted once into page order (stream_pack).  Tests: test_decode_stream_layer.py.
 
 #include <torch/extension.h>
 #include <cuda_fp16.h>
@@ -79,7 +48,6 @@ constexpr int HIDDEN = 4096, FF = 14336, QKV_N = 6144, HEADS = 32, KV_HEADS = 8,
 constexpr int GROUP = 128;                        // weights' scale group
 constexpr int WAVES = 8, THREADS = WAVES * 64;    // one workgroup: 8 waves, 512 threads
 constexpr int BLOCKS = 256;                       // one workgroup per CU
-constexpr int WAVE_ITEMS = BLOCKS * WAVES;        // 2048 waves
 constexpr int PAGE = 1024;                        // bytes of int4 one wave reads at once (2048 K)
 // Loads in flight decide what a hand-off costs (bench_handoff.hip: 2.4 us behind an empty queue,
 // 6.2 behind 4 pages per wave, 25 behind 15), and 3-4 pages per wave already saturate HBM.
@@ -129,10 +97,6 @@ __device__ __forceinline__ void st16(void* base, int off, unsigned short v) {
 
 __device__ __forceinline__ bool isnan16(unsigned v) {
     return (v & 0x7C00u) == 0x7C00u && (v & 0x03FFu) != 0u;
-}
-__device__ __forceinline__ bool anynan(const uint4& r) {
-    return isnan16(r.x & 0xFFFFu) || isnan16(r.x >> 16) || isnan16(r.y & 0xFFFFu) || isnan16(r.y >> 16) ||
-           isnan16(r.z & 0xFFFFu) || isnan16(r.z >> 16) || isnan16(r.w & 0xFFFFu) || isnan16(r.w >> 16);
 }
 __device__ __forceinline__ bool nan2(unsigned v) { return isnan16(v & 0xFFFFu) || isnan16(v >> 16); }
 
@@ -306,6 +270,8 @@ __device__ __forceinline__ void stream_rows(const int8_t* weights, const half* s
 // output per lane); the waves combine in shared memory.
 struct AttnShared {
     float part[WAVES][DIM + 2];
+    float peak[WAVES];         // each wave's largest score
+    float4 prob[WAVES][8];     // each wave's 32 unnormalized probabilities
 };
 
 // The head's older K/V rows for the first 8 x KV_ROWS positions, one load per lane and row.  They
@@ -331,6 +297,22 @@ __device__ __forceinline__ void load_rows(OldRows& old, const half* keys, const 
     }
 }
 
+// Sums 2 N values per lane over the wave, N = 16 first: each step keeps half of the values and gives
+// the other half to the lane O = 2 N away.  Lane l ends with the sum of value l >> 1, over the lanes
+// of its parity; 31 shuffles where a separate reduction per value takes 192.
+template <int N>
+__device__ __forceinline__ void fold(float* s, int lane) {
+    if constexpr (N > 0) {
+        const bool upper = (lane & (2 * N)) != 0;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const float keep = upper ? s[i + N] : s[i], give = upper ? s[i] : s[i + N];
+            s[i] = keep + __shfl_xor(give, 2 * N, 64);
+        }
+        fold<N / 2>(s, lane);
+    }
+}
+
 __device__ __forceinline__ void attend_body(OldRows& old, const half* q_buf, const half* kv_fresh, const half* keys, const half* values,
                                             half* attn_out, int capacity, int current, int head, AttnShared& sh,
                                             unsigned long long* stamps) {
@@ -347,7 +329,41 @@ __device__ __forceinline__ void attend_body(OldRows& old, const half* q_buf, con
     } while (!NOWAIT && (nan2(qp) || nan2(kp) || nan2(vp)));
     if (stamps && tid == 0) stamps[4] = __builtin_amdgcn_s_memrealtime();   // q, k, v have arrived
     const float q0 = __half2float(h_lo(qp)), q1 = __half2float(h_hi(qp));
-    float m = -INFINITY, l = 0.f, o0 = 0.f, o1 = 0.f;
+    // the first 256 positions: one score per pair of lanes, one exponential per score
+    static_assert(KV_ROWS == 32, "fold leaves value lane >> 1");
+    float s[KV_ROWS];
+#pragma unroll
+    for (int i = 0; i < KV_ROWS; ++i) {
+        if (wave + WAVES * i == current) { old.k[i] = kp; old.v[i] = vp; }
+        s[i] = q0 * __half2float(h_lo(old.k[i])) + q1 * __half2float(h_hi(old.k[i]));
+    }
+    fold<KV_ROWS / 2>(s, lane);
+    const bool visible = wave + WAVES * (lane >> 1) < n;
+    const float score = visible ? (s[0] + __shfl_xor(s[0], 1, 64)) * 0.08838834764831845f : -INFINITY;   // / sqrt(128)
+    float peak = score;
+#pragma unroll
+    for (int o = 32; o > 1; o /= 2) peak = fmaxf(peak, __shfl_xor(peak, o, 64));
+    __syncthreads();   // sh shares memory with the last phase's activations
+    if (lane == 0) sh.peak[wave] = peak;
+    __syncthreads();
+    float m = sh.peak[0];
+#pragma unroll
+    for (int w = 1; w < WAVES; ++w) m = fmaxf(m, sh.peak[w]);
+    const float prob = visible ? __expf(score - m) : 0.f;
+    if ((lane & 1) == 0) reinterpret_cast<float*>(sh.prob[wave])[lane >> 1] = prob;
+    float l = prob, o0 = 0.f, o1 = 0.f;
+#pragma unroll
+    for (int o = 32; o > 1; o /= 2) l += __shfl_xor(l, o, 64);
+    __builtin_amdgcn_wave_barrier();
+    asm volatile("" ::: "memory");   // the wave's writes above come before its reads here
+#pragma unroll
+    for (int i = 0; i < KV_ROWS / 4; ++i) {
+        const float4 p = sh.prob[wave][i];
+        o0 += p.x * __half2float(h_lo(old.v[4 * i])) + p.y * __half2float(h_lo(old.v[4 * i + 1])) +
+              p.z * __half2float(h_lo(old.v[4 * i + 2])) + p.w * __half2float(h_lo(old.v[4 * i + 3]));
+        o1 += p.x * __half2float(h_hi(old.v[4 * i])) + p.y * __half2float(h_hi(old.v[4 * i + 1])) +
+              p.z * __half2float(h_hi(old.v[4 * i + 2])) + p.w * __half2float(h_hi(old.v[4 * i + 3]));
+    }
     auto batch = [&](int base_t, unsigned* ck, unsigned* cv) {   // positions base_t + 8 i, i < BATCH
         float sc[BATCH];
 #pragma unroll
@@ -370,9 +386,6 @@ __device__ __forceinline__ void attend_body(OldRows& old, const half* q_buf, con
             m = mn;
         }
     };
-#pragma unroll
-    for (int b = 0; b < KV_ROWS / BATCH; ++b)
-        if (wave + WAVES * BATCH * b < n) batch(wave + WAVES * BATCH * b, old.k + BATCH * b, old.v + BATCH * b);
     for (int base_t = wave + WAVES * KV_ROWS; base_t < n; base_t += WAVES * BATCH) {   // longer contexts
         unsigned kk[BATCH], vv[BATCH];
 #pragma unroll
@@ -383,7 +396,7 @@ __device__ __forceinline__ void attend_body(OldRows& old, const half* q_buf, con
         }
         batch(base_t, kk, vv);
     }
-    __syncthreads();   // sh shares memory with the last phase's activations
+    __syncthreads();
     if (stamps && tid == 0) stamps[5] = __builtin_amdgcn_s_memrealtime();   // every wave has scanned its rows
     sh.part[wave][2 * lane] = o0;
     sh.part[wave][2 * lane + 1] = o1;
@@ -416,17 +429,23 @@ struct LayerArgs {
     float t_qkv, t_o, t_gu, t_dn;
 };
 
+constexpr int SLOTS = 64;      // copies of the hand-off buffers, one per layer executed
+constexpr int MAX_COUNT = 32;  // layers per launch: a slot is used once in a launch
+static_assert(SLOTS > MAX_COUNT, "no hand-off address is rewritten within a launch");
+constexpr int KV_FRESH = KV_HEADS * 2 * DIM;
+
 struct LayerRun {
     const LayerArgs* layers;
+    int first, count;
     const half* h_in; half* h_out;
     const half* cos; const half* sin; const int64_t* position; const int64_t* slot;
     int capacity; float eps;
-    half* q_buf; half* kv_fresh; half* attn_buf; half* h2_buf; half* g_buf;
-    unsigned* epoch;
-    unsigned* flags;   // [3][256]: the epoch + 1 in which workgroup b finished attention, o_proj, gate/up
-    // optional, 24 per workgroup (100 MHz): [phase * 3 + {start, input staged, rows done}]; attention has
-    // {start, inputs arrived, scanned}; [15 + kind] the await of hand-off `kind` returned, [18 + kind] its
-    // rows were acknowledged by memory
+    half* q_buf; half* kv_fresh; half* attn_buf; half* h2_buf; half* g_buf; half* h_buf;   // [SLOTS][...]
+    unsigned* epoch;   // the last tag used
+    unsigned* flags;   // [4][256]: the last tag for which workgroup b finished attention, o_proj, gate/up, down
+    // optional, 24 per workgroup (100 MHz), of the launch's layer count / 2: [phase * 3 + {start, input
+    // staged, rows done}]; attention has {start, inputs arrived, scanned}; [15 + kind] the await of
+    // hand-off `kind` returned, [19 + kind] its rows were acknowledged by memory
     unsigned long long* stamps;
 };
 
@@ -444,36 +463,38 @@ struct alignas(16) Scratch {
 };
 static_assert(sizeof(Scratch) > 80 * 1024, "one workgroup per CU");
 
-__global__ void __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(2)))
-stream_layer_kernel(LayerRun S, int layer) {
-    __shared__ Scratch sh;
-
-    const LayerArgs& W = S.layers[layer];
+// Layer `index` of the launch.  h of the layer before it is awaited here, except for the first.
+__device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned tag, Scratch& sh) {
+    const LayerArgs& W = S.layers[S.first + index];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int g0 = __builtin_amdgcn_readfirstlane(blockIdx.x * WAVES + wave);   // this wave's index in the 2048-wave grid
-    const unsigned e = ld32<COHERENT>(S.epoch, 0);
-    const int copy = (int)(e & 1u), other = copy ^ 1;
+    const int copy = (int)(tag % SLOTS), before = (int)((tag - 1) % SLOTS);
+    const bool last = index == S.count - 1;
+    const half* h_in = index == 0 ? S.h_in : S.h_buf + before * HIDDEN;
+    half* h_out = last ? S.h_out : S.h_buf + copy * HIDDEN;
+    half *q_buf = S.q_buf + copy * HIDDEN, *kv_fresh = S.kv_fresh + copy * KV_FRESH;
+    half *attn_buf = S.attn_buf + copy * HIDDEN, *h2_buf = S.h2_buf + copy * HIDDEN, *g_buf = S.g_buf + copy * FF;
+    unsigned long long* stamps = S.stamps && index == S.count / 2 ? S.stamps + blockIdx.x * 24 : nullptr;
 
     auto stamp = [&](int k) {
-        if (S.stamps && tid == 0) S.stamps[blockIdx.x * 24 + k] = __builtin_amdgcn_s_memrealtime();
+        if (stamps && tid == 0) stamps[k] = __builtin_amdgcn_s_memrealtime();
     };
 
-    // Hand-offs to every workgroup (attention -> o, o -> gate/up, gate/up -> down): each producer
-    // raises one word once its rows are acknowledged by memory, one wave of each consumer polls the
-    // 1 KB of words, and the rows are then read through the L2.
+    // Hand-offs to every workgroup: each producer raises one word once its rows are acknowledged by
+    // memory, one wave of each consumer polls the 1 KB of words.
     auto arrive = [&](int kind) {
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         __syncthreads();
-        stamp(18 + kind);
-        if (tid == 0) st32<COHERENT>(S.flags, (kind * BLOCKS + blockIdx.x) * 4, e + 1);
+        stamp(19 + kind);
+        if (tid == 0) st32<COHERENT>(S.flags, (kind * BLOCKS + blockIdx.x) * 4, tag);
     };
-    auto await = [&](int kind, int producers) {
+    auto await = [&](int kind, int producers, unsigned value) {
         if (wave == 0 && !NOWAIT) {
             for (bool wait = true; wait;) {
                 wait = false;
                 if (lane * 4 < producers) {
                     const uint4 v = ld128<POLL>(S.flags, (kind * BLOCKS + 4 * lane) * 4);
-                    wait = v.x != e + 1 || v.y != e + 1 || v.z != e + 1 || v.w != e + 1;
+                    wait = v.x != value || v.y != value || v.z != value || v.w != value;
                 }
             }
         }
@@ -481,27 +502,27 @@ stream_layer_kernel(LayerRun S, int layer) {
         stamp(15 + kind);
     };
 
-    // Rotate: reset the copy the previous launch used.  Launches on one stream are ordered,
-    // so its readers are done; this copy is next written a launch from now, so nothing can
-    // poll it before it is clean.
+    stamp(0);
+    OldRows old;   // these do not depend on the layer before
+    if (blockIdx.x < HEADS) load_rows(old, W.keys, W.values, S.capacity, (int)*S.slot, blockIdx.x);
+    if (index > 0) await(3, BLOCKS, tag - 1);
+
+    // Every workgroup is done with the slot before this one: reset its sentinels.  It is next used
+    // SLOTS - 1 layers from now.
     {
         const int lo = blockIdx.x * 16, hi = lo + 16;
         for (int i = lo + tid; i < hi; i += THREADS) {
-            st16<COHERENT>(S.q_buf, (other * HIDDEN + i) * 2, (unsigned short)NAN16);
+            st16<COHERENT>(S.q_buf, (before * HIDDEN + i) * 2, (unsigned short)NAN16);
         }
         const int klo = blockIdx.x * 8, khi = klo + 8;
         for (int i = klo + tid; i < khi; i += THREADS)
-            st16<COHERENT>(S.kv_fresh, (other * (KV_HEADS * 2 * DIM) + i) * 2, (unsigned short)NAN16);
+            st16<COHERENT>(S.kv_fresh, (before * KV_FRESH + i) * 2, (unsigned short)NAN16);
     }
 
-    OldRows old;
-    if (blockIdx.x < HEADS) load_rows(old, W.keys, W.values, S.capacity, (int)*S.slot, blockIdx.x);
-
     // ======================= QKV: 6144 rows, 3 per wave =====================================
-    stamp(0);
     {
         Act<PAGES4> act;
-        prepare<HIDDEN, true>(S.h_in, W.input_norm, S.eps, W.t_qkv, sh.proj.act_q, sh.proj.qsum, sh.proj.ascale,
+        prepare<HIDDEN, true>(h_in, W.input_norm, S.eps, W.t_qkv, sh.proj.act_q, sh.proj.qsum, sh.proj.ascale,
                                      sh.proj.ss, act);
         float out[3];
         stamp(1);
@@ -523,8 +544,8 @@ stream_layer_kernel(LayerRun S, int layer) {
                 const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
                 const half u = __hsub(mul16(a0, c), mul16(b0, s));
                 const half v = __hadd(mul16(b0, c), mul16(a0, s));
-                st16<COHERENT>(S.q_buf + copy * HIDDEN, (h * DIM + d) * 2, __half_as_ushort(u));
-                st16<COHERENT>(S.q_buf + copy * HIDDEN, (h * DIM + d + 64) * 2, __half_as_ushort(v));
+                st16<COHERENT>(q_buf, (h * DIM + d) * 2, __half_as_ushort(u));
+                st16<COHERENT>(q_buf, (h * DIM + d + 64) * 2, __half_as_ushort(v));
             } else if (n0 < 5120) {   // key: the cache and this launch's fresh row
                 const int rel = n0 - 4096, kh = rel / DIM, d = (rel % DIM) / 2;
                 const half c = S.cos[pos * DIM + d], s = S.sin[pos * DIM + d];
@@ -533,27 +554,26 @@ stream_layer_kernel(LayerRun S, int layer) {
                 const int base = (kh * S.capacity + slot) * DIM;
                 st16<COHERENT>(W.keys, (base + d) * 2, __half_as_ushort(u));
                 st16<COHERENT>(W.keys, (base + d + 64) * 2, __half_as_ushort(v));
-                const int fb = copy * (KV_HEADS * 2 * DIM) + (kh * 2) * DIM;
-                st16<COHERENT>(S.kv_fresh, (fb + d) * 2, __half_as_ushort(u));
-                st16<COHERENT>(S.kv_fresh, (fb + d + 64) * 2, __half_as_ushort(v));
+                const int fb = (kh * 2) * DIM;
+                st16<COHERENT>(kv_fresh, (fb + d) * 2, __half_as_ushort(u));
+                st16<COHERENT>(kv_fresh, (fb + d + 64) * 2, __half_as_ushort(v));
             } else {   // value
                 const int rel = n0 - 5120, kh = rel / DIM, dim = rel % DIM;
                 const int base = (kh * S.capacity + slot) * DIM;
                 st16<COHERENT>(W.values, (base + dim) * 2, __half_as_ushort(a0));
                 st16<COHERENT>(W.values, (base + dim + 1) * 2, __half_as_ushort(b0));
-                const int fb = copy * (KV_HEADS * 2 * DIM) + (kh * 2 + 1) * DIM;
-                st16<COHERENT>(S.kv_fresh, (fb + dim) * 2, __half_as_ushort(a0));
-                st16<COHERENT>(S.kv_fresh, (fb + dim + 1) * 2, __half_as_ushort(b0));
+                const int fb = (kh * 2 + 1) * DIM;
+                st16<COHERENT>(kv_fresh, (fb + dim) * 2, __half_as_ushort(a0));
+                st16<COHERENT>(kv_fresh, (fb + dim + 1) * 2, __half_as_ushort(b0));
             }
         }
     }
 
-    // ======================= attention: 4 workgroups per head ===============================
+    // ======================= attention: one workgroup per head ==============================
     stamp(3);
     if (blockIdx.x < HEADS) {
-        attend_body(old, S.q_buf + copy * HIDDEN, S.kv_fresh + copy * (KV_HEADS * 2 * DIM), W.keys, W.values,
-                    S.attn_buf + copy * HIDDEN, S.capacity, (int)*S.slot, blockIdx.x, sh.attn,
-                    S.stamps ? S.stamps + blockIdx.x * 24 : nullptr);
+        attend_body(old, q_buf, kv_fresh, W.keys, W.values, attn_buf, S.capacity, (int)*S.slot, blockIdx.x, sh.attn,
+                    stamps);
         arrive(0);
     }
 
@@ -562,18 +582,18 @@ stream_layer_kernel(LayerRun S, int layer) {
     {
         const int row0 = 2 * g0;
         Act<PAGES4> act;
-        await(0, HEADS);
-        prepare<HIDDEN, false>(S.attn_buf + copy * HIDDEN, nullptr, 0.f, W.t_o, sh.proj.act_q, sh.proj.qsum,
+        await(0, HEADS, tag);
+        prepare<HIDDEN, false>(attn_buf, nullptr, 0.f, W.t_o, sh.proj.act_q, sh.proj.qsum,
                                      sh.proj.ascale, sh.proj.ss, act);
         float out[2];
         stamp(7);
         stream_rows<2, PAGES4>(W.o_w + (size_t)row0 * 2048, W.o_s + (size_t)row0 * GPROW4, act, out);
         stamp(8);
         if (lane == 0) {
-            const unsigned hin = ld32<COHERENT>(S.h_in, row0 * 2);
+            const unsigned hin = ld32<COHERENT>(h_in, row0 * 2);
             const half y0 = __hadd(__float2half(out[0]), h_lo(hin));
             const half y1 = __hadd(__float2half(out[1]), h_hi(hin));
-            st32<COHERENT>(S.h2_buf + copy * HIDDEN, row0 * 2, pack_h(y0, y1));
+            st32<COHERENT>(h2_buf, row0 * 2, pack_h(y0, y1));
         }
         arrive(1);
     }
@@ -583,8 +603,8 @@ stream_layer_kernel(LayerRun S, int layer) {
     {
         const int row0 = 14 * g0;
         Act<PAGES4> act;
-        await(1, BLOCKS);
-        prepare<HIDDEN, true>(S.h2_buf + copy * HIDDEN, W.post_norm, S.eps, W.t_gu, sh.proj.act_q, sh.proj.qsum,
+        await(1, BLOCKS, tag);
+        prepare<HIDDEN, true>(h2_buf, W.post_norm, S.eps, W.t_gu, sh.proj.act_q, sh.proj.qsum,
                                     sh.proj.ascale, sh.proj.ss, act);
         float out[14];
         stamp(10);
@@ -597,7 +617,7 @@ stream_layer_kernel(LayerRun S, int layer) {
                 const half up = __float2half(out[2 * i + 1]);
                 const float x = __half2float(gate);
                 const half act = __float2half(x / (1.f + expf(-x)));
-                st16<COHERENT>(S.g_buf + copy * FF, (row0 / 2 + i) * 2, __half_as_ushort(__hmul(act, up)));
+                st16<COHERENT>(g_buf, (row0 / 2 + i) * 2, __half_as_ushort(__hmul(act, up)));
             }
         }
         arrive(2);
@@ -608,24 +628,31 @@ stream_layer_kernel(LayerRun S, int layer) {
     {
         const int row0 = 2 * g0;
         Act<PAGESF> act;
-        await(2, BLOCKS);
-        prepare<FF, false>(S.g_buf + copy * FF, nullptr, 0.f, W.t_dn, sh.proj.act_q, sh.proj.qsum, sh.proj.ascale,
+        await(2, BLOCKS, tag);
+        prepare<FF, false>(g_buf, nullptr, 0.f, W.t_dn, sh.proj.act_q, sh.proj.qsum, sh.proj.ascale,
                                  sh.proj.ss, act);
         float out[2];
         stamp(13);
         stream_rows<2, PAGESF>(W.dn_w + (size_t)row0 * 7168, W.dn_s + (size_t)row0 * GPROWF, act, out);
         stamp(14);
         if (lane == 0) {
-            const unsigned h2 = ld32<COHERENT>(S.h2_buf + copy * HIDDEN, row0 * 2);
+            const unsigned h2 = ld32<COHERENT>(h2_buf, row0 * 2);
             const half y0 = __hadd(__float2half(out[0]), h_lo(h2));
             const half y1 = __hadd(__float2half(out[1]), h_hi(h2));
-            st32<COHERENT>(S.h_out, row0 * 2, pack_h(y0, y1));
+            st32<COHERENT>(h_out, row0 * 2, pack_h(y0, y1));
         }
+        if (!last) arrive(3);
     }
+}
 
-    // The epoch advances only after this workgroup has consumed every other workgroup's
-    // gate/up and down values, so every workgroup has read it before it changes.
-    if (blockIdx.x == 0 && tid == 0) st32<COHERENT>(S.epoch, 0, e + 1);
+__global__ void __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(2)))
+stream_layers_kernel(LayerRun S) {
+    __shared__ Scratch sh;
+    const unsigned e = ld32<COHERENT>(S.epoch, 0);
+    for (int i = 0; i < S.count; ++i) run_layer(S, i, e + 1 + i, sh);
+    // Workgroup 0 has consumed every other workgroup's gate/up rows of the last layer, so all of
+    // them have read the epoch before it changes.
+    if (blockIdx.x == 0 && threadIdx.x == 0) st32<COHERENT>(S.epoch, 0, e + S.count);
 }
 
 }  // namespace
@@ -659,7 +686,7 @@ torch::Tensor stream_pack(torch::Tensor prod, int64_t k) {
     return out.reshape({rows, pages, 64, 16}).contiguous();
 }
 
-// Per-layer table for stream_layer_kernel: stream-packed weights, transposed scales
+// Per-layer table for stream_layers_kernel: stream-packed weights, transposed scales
 // ([outputs][k/128] halves, so a page's 16 scales are contiguous), the norms, the caches and
 // the TEAL thresholds.
 torch::Tensor pack_stream_layers(std::vector<torch::Tensor> qkv_w, std::vector<torch::Tensor> qkv_s,
@@ -715,28 +742,27 @@ torch::Tensor pack_stream_layers(std::vector<torch::Tensor> qkv_w, std::vector<t
     return host.to(qkv_w[0].device());
 }
 
-// scratch layout (bytes): q 2 x 8 KB | kv 2 x 4 KB | attention 2 x 8 KB | h2 2 x 8 KB |
-// g 2 x 28 KB | flags 3 KB
-constexpr int64_t S_Q = 0, S_KV = 16384, S_ATTN = S_KV + 8192, S_H2 = S_ATTN + 16384, S_G = S_H2 + 16384,
-                  S_FLAGS = S_G + 57344, S_END = S_FLAGS + 3 * BLOCKS * 4;
+// scratch layout (bytes), SLOTS copies each: q 8 KB | new K/V row 4 KB | attention 8 KB | h2 8 KB |
+// g 28 KB | h 8 KB; then 4 KB of flags
+constexpr int64_t S_Q = 0, S_KV = S_Q + (int64_t)SLOTS * HIDDEN * 2, S_ATTN = S_KV + (int64_t)SLOTS * KV_FRESH * 2,
+                  S_H2 = S_ATTN + (int64_t)SLOTS * HIDDEN * 2, S_G = S_H2 + (int64_t)SLOTS * HIDDEN * 2,
+                  S_H = S_G + (int64_t)SLOTS * FF * 2, S_FLAGS = S_H + (int64_t)SLOTS * HIDDEN * 2,
+                  S_END = S_FLAGS + 4 * BLOCKS * 4;
 
 int64_t stream_scratch_bytes() { return S_END; }
 
-// One decoder layer in one launch.  epoch: one int32, zeroed once and kept (it is the launch
-// number that rotates the hand-off buffers); scratch: stream_scratch_bytes(), filled with
-// 0xFF bytes once and kept (0xFFFF is an fp16 NaN and 0xFFFFFFFF an fp32 NaN; 0x7F bytes
-// would not do: 0x7F7F7F7F is a finite fp32, so the first launch's attention combine could
-// take an unwritten partial as ready).
-torch::Tensor stream_layer(torch::Tensor h_in, torch::Tensor table, int64_t layer, int64_t capacity, double eps,
-                           torch::Tensor cos, torch::Tensor sin, torch::Tensor position, torch::Tensor slot,
-                           torch::Tensor scratch, torch::Tensor epoch,
-                           std::optional<torch::Tensor> stamps) {
+// Decoder layers first .. first + count - 1 in one launch.  epoch: one int32, zeroed once and kept;
+// scratch: stream_scratch_bytes(), filled with 0xFF bytes once (0xFFFF is an fp16 NaN) and kept.
+torch::Tensor stream_layers(torch::Tensor h_in, torch::Tensor table, int64_t first, int64_t count, int64_t capacity,
+                            double eps, torch::Tensor cos, torch::Tensor sin, torch::Tensor position,
+                            torch::Tensor slot, torch::Tensor scratch, torch::Tensor epoch,
+                            std::optional<torch::Tensor> stamps) {
     TORCH_CHECK(h_in.is_cuda() && h_in.scalar_type() == torch::kHalf && h_in.numel() == HIDDEN &&
                     h_in.is_contiguous(), "expected a contiguous fp16 hidden state of 4096");
     TORCH_CHECK(table.is_cuda() && table.scalar_type() == torch::kUInt8 && table.numel() % sizeof(LayerArgs) == 0,
                 "expected a table from pack_stream_layers");
-    const int count = (int)(table.numel() / sizeof(LayerArgs));
-    TORCH_CHECK(layer >= 0 && layer < count, "layer outside the table");
+    const int64_t entries = table.numel() / (int64_t)sizeof(LayerArgs);
+    TORCH_CHECK(first >= 0 && count >= 1 && count <= MAX_COUNT && first + count <= entries, "layers outside the table");
     TORCH_CHECK(scratch.is_cuda() && scratch.scalar_type() == torch::kInt32 && scratch.numel() * 4 >= stream_scratch_bytes(),
                 "scratch smaller than stream_scratch_bytes()");
     TORCH_CHECK(epoch.is_cuda() && epoch.scalar_type() == torch::kInt32 && epoch.numel() >= 1, "epoch: int32[1]");
@@ -746,6 +772,8 @@ torch::Tensor stream_layer(torch::Tensor h_in, torch::Tensor table, int64_t laye
     auto base = reinterpret_cast<char*>(scratch.data_ptr());
     LayerRun S;
     S.layers = reinterpret_cast<const LayerArgs*>(table.data_ptr());
+    S.first = (int)first;
+    S.count = (int)count;
     S.h_in = reinterpret_cast<const half*>(h_in.data_ptr<at::Half>());
     S.h_out = reinterpret_cast<half*>(h_out.data_ptr<at::Half>());
     S.cos = reinterpret_cast<const half*>(cos.data_ptr<at::Half>());
@@ -759,12 +787,13 @@ torch::Tensor stream_layer(torch::Tensor h_in, torch::Tensor table, int64_t laye
     S.attn_buf = reinterpret_cast<half*>(base + S_ATTN);
     S.h2_buf = reinterpret_cast<half*>(base + S_H2);
     S.g_buf = reinterpret_cast<half*>(base + S_G);
+    S.h_buf = reinterpret_cast<half*>(base + S_H);
     S.epoch = reinterpret_cast<unsigned*>(epoch.data_ptr());
     S.flags = reinterpret_cast<unsigned*>(base + S_FLAGS);
     TORCH_CHECK(!stamps || (stamps->is_cuda() && stamps->scalar_type() == torch::kInt64 &&
                             stamps->numel() >= (int64_t)BLOCKS * 24), "stamps: int64 [24 per workgroup]");
     S.stamps = stamps ? reinterpret_cast<unsigned long long*>(stamps->data_ptr()) : nullptr;
-    stream_layer_kernel<<<BLOCKS, THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(S, (int)layer);
+    stream_layers_kernel<<<BLOCKS, THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(S);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return h_out;
 }
@@ -774,10 +803,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("weights"), pybind11::arg("k"));
     m.def("pack_stream_layers", &pack_stream_layers,
           "Device table of stream-packed per-layer weights, norms, caches and thresholds");
-    m.def("stream_scratch_bytes", &stream_scratch_bytes, "Scratch bytes stream_layer needs");
-    m.def("stream_layer", &stream_layer, "One Mistral-7B decoder layer in one launch (W4A8, batch 1)",
-          pybind11::arg("h_in"), pybind11::arg("table"), pybind11::arg("layer"), pybind11::arg("capacity"),
-          pybind11::arg("eps"), pybind11::arg("cos"), pybind11::arg("sin"), pybind11::arg("position"),
-          pybind11::arg("slot"), pybind11::arg("scratch"), pybind11::arg("epoch"),
+    m.def("stream_scratch_bytes", &stream_scratch_bytes, "Scratch bytes stream_layers needs");
+    m.def("stream_layers", &stream_layers, "Consecutive Mistral-7B decoder layers in one launch (W4A8, batch 1)",
+          pybind11::arg("h_in"), pybind11::arg("table"), pybind11::arg("first"), pybind11::arg("count"),
+          pybind11::arg("capacity"), pybind11::arg("eps"), pybind11::arg("cos"), pybind11::arg("sin"),
+          pybind11::arg("position"), pybind11::arg("slot"), pybind11::arg("scratch"), pybind11::arg("epoch"),
           pybind11::arg("stamps") = std::nullopt);
 }

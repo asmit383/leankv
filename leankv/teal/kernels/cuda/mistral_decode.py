@@ -219,11 +219,12 @@ def install_decode_ops(model, capacity, fuse_norms=True, attention_splits=1, hea
 
 @torch.no_grad()
 def install_stream_layers(model, threshold=lambda layer, kind: 0.0):
-    """Decode only, gfx950: every decoder layer runs as one stream_layer launch
+    """Decode only, gfx950: all decoder layers run in one stream_layers launch
     (decode_stream_layer.cu) on W4A8 weights quantized as install_int4 does them: the
-    production pack_weights layout, permuted once into the ring's page order. Prefill and
-    every non-decode call keep the layer's existing forward. Call after install_int4 and
-    install_decode_ops; the final norm and lm_head are untouched."""
+    production pack_weights layout, permuted once into page order. Layer 0's forward launches
+    all of them and the other layers pass the result through. Prefill and every non-decode call
+    keep the layers' existing forwards. Call after install_int4 and install_decode_ops; the
+    final norm and lm_head are untouched."""
     from ext_build import load_ext
     direct = load_ext("sparse_int4_ext_wave64_direct", 64)
     stream = load_ext("decode_stream_layer")
@@ -292,11 +293,13 @@ def install_stream_layers(model, threshold=lambda layer, kind: 0.0):
                     or output_attentions or not hidden_states.is_contiguous()):
                 return original(hidden_states, attention_mask, position_ids, past_key_value,
                                 output_attentions, use_cache, cache_position, **kwargs)
-            capacity = past_key_value.key_cache[index].size(2)
-            cos, sin = rotary(capacity)
-            output = stream.stream_layer(hidden_states, table(past_key_value), index, capacity, eps, cos, sin,
-                                         position_ids.reshape(-1).contiguous(), cache_position.contiguous(),
-                                         scratch, epoch)
+            output = hidden_states
+            if index == 0:   # the whole stack; the later layers hand it on
+                capacity = past_key_value.key_cache[0].size(2)
+                cos, sin = rotary(capacity)
+                output = stream.stream_layers(hidden_states, table(past_key_value), 0, len(layers), capacity, eps,
+                                              cos, sin, position_ids.reshape(-1).contiguous(),
+                                              cache_position.contiguous(), scratch, epoch)
             return (output, past_key_value) if use_cache else (output,)
 
         layer.forward = forward
