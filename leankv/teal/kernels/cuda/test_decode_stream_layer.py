@@ -22,15 +22,14 @@ from ext_build import load_ext  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--layers", type=int, default=32)
 ap.add_argument("--replays", type=int, default=20)
-ap.add_argument("--ring", type=int, default=0,
-                help="ring pages per wave (0 = the kernel's 16; use 15 if 157 KB of static LDS "
-                     "does not fit)")
+ap.add_argument("--depth", type=int, default=0, help="pages in flight per wave (0 = the kernel's default)")
+ap.add_argument("--nowait", action="store_true", help="skip every hand-off wait (wrong results, stream time only)")
 args = ap.parse_args()
 GS, CAP, POS, L = 128, 256, 200, args.layers
 torch.manual_seed(0)
 direct = load_ext("sparse_int4_ext_wave64_direct", 64)
 attention = load_ext("decode_attention")
-stream_ext = load_ext("decode_stream_layer", defines={"RING": args.ring} if args.ring else None)
+stream_ext = load_ext("decode_stream_layer", defines={"DEPTH": args.depth or 4, "NOWAIT": int(args.nowait)})
 
 
 def quantize(W):
@@ -226,16 +225,41 @@ b.record()
 torch.cuda.synchronize()
 print(f"{L} layers, five kernels per layer:      {a.elapsed_time(b) * 1000 / args.replays / L:6.2f} us per layer")
 
-# where the layer's time goes: the median start of each phase across workgroups, one launch
-stamps = torch.zeros(256 * 5, dtype=torch.int64, device="cuda")
+# where the layer's time goes: one stamped launch right behind a second of sustained load
+stamps = torch.zeros(256 * 24, dtype=torch.int64, device="cuda")
+one(h, tL, 0, stamps=stamps)
+for _ in range(400):
+    g.replay()
 one(h, tL, 0, stamps=stamps)
 torch.cuda.synchronize()
-st = stamps.view(256, 5).double().cpu() * 0.01   # s_memrealtime is 100 MHz -> 10 ns ticks
-med = lambda v: sorted(v.tolist())[len(v) // 2]
-base = med(st[:, 0])
-names = ["QKV", "attention", "o_proj", "gate/up", "down"]
-print("phase start after the QKV start (median over workgroups): " +
-      ", ".join(f"{n} {med(st[:, i]) - base:5.2f}" for i, n in enumerate(names)) + " us")
+st = stamps.view(256, 24).double().cpu() * 0.01   # s_memrealtime is 100 MHz -> 10 ns ticks
+st -= st[:, 0].min()
+at = st[:32]
+print(f"attention (32 workgroups, med/max): start {at[:, 3].median():.2f}/{at[:, 3].max():.2f}, q k v arrived "
+      f"{at[:, 4].median():.2f}/{at[:, 4].max():.2f}, scanned {at[:, 5].median():.2f}/{at[:, 5].max():.2f}, "
+      f"stored {at[:, 18].median():.2f}/{at[:, 18].max():.2f}")
+for kind, (name, staged) in enumerate((("attention -> o", 7), ("o -> gate/up", 10), ("gate/up -> down", 13))):
+    made = (at if kind == 0 else st)[:, 18 + kind].max()   # the last producer's rows are in memory
+    seen, ready = st[:, 15 + kind], st[:, staged]
+    print(f"{name:16s} last rows in memory {made:6.2f}, flags seen +{(seen - made).median():.2f}/+{(seen - made).max():.2f}, "
+          f"input staged +{(ready - seen).median():.2f}/+{(ready - seen).max():.2f}")
+names, mb = ["QKV", "attention", "o_proj", "gate/up", "down"], [13.0, 0, 8.7, 60.6, 30.3]
+print("phase      start med/max   staged med/max   rows done med/max   stream")
+for i, n in enumerate(names):
+    rows = st[:32] if n == "attention" else st
+    c = [rows[:, 3 * i + k] for k in range(3)]
+    if n == "attention":
+        print(f"{n:9s} {c[0].median():6.2f} {c[0].max():6.2f}")
+        continue
+    rate = mb[i] / (c[2] - c[1]).median().item()
+    print(f"{n:9s} {c[0].median():6.2f} {c[0].max():6.2f}   {c[1].median():6.2f} {c[1].max():6.2f}   "
+          f"{c[2].median():6.2f} {c[2].max():6.2f}   {rate:5.2f} TB/s")
+a.record()
+for _ in range(100):
+    g.replay()
+b.record()
+torch.cuda.synchronize()
+print(f"sustained: {a.elapsed_time(b) * 1000 / 100 / L:6.2f} us per layer")
 
 print("ALL OK" if failures == 0 else f"{failures} FAILURES")
 sys.exit(1 if failures else 0)
