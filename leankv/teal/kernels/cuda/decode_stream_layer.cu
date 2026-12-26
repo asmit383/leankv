@@ -10,8 +10,8 @@
 //   gate/up  28672 rows  post-attention RMSNorm + W4A8 + SiLU(gate)*up -> g
 //   down      4096 rows  W4A8 over 14336 + residual -> h
 //
-// Weights are held in registers and loaded while a phase waits for its input: all pages of QKV, o
-// and down, and a sliding window of DEPTH pages (of 32 per wave) of gate/up.
+// Weights are loaded while a phase waits for its input, all pages of every phase: into registers, and
+// for gate/up (32 pages per wave) DEPTH pages into registers and the rest into shared memory.
 //
 // Hand-offs.  QKV -> attention is by value: q and the new K/V row start as fp16 NaN and the head's
 // workgroup polls exactly the bytes it needs.  The four that go to every workgroup (attention -> o,
@@ -50,10 +50,10 @@ constexpr int GROUP = 128;                        // weights' scale group
 constexpr int WAVES = 8, THREADS = WAVES * 64;    // one workgroup: 8 waves, 512 threads
 constexpr int BLOCKS = 256;                       // one workgroup per CU
 constexpr int PAGE = 1024;                        // bytes of int4 one wave reads at once (2048 K)
-// Loads in flight slow a hand-off that is waited on beside them (bench_handoff.hip), and pages not
-// yet loaded when the wait ends cost stream time: 8 pages 48.0 us per layer, 16 45.0, 24 45.3.
+// Every weight page of a phase is loaded before its input arrives.  gate/up has 32 pages per wave:
+// DEPTH stay in registers and the rest go to shared memory, because 32 in registers spill.
 #ifndef DEPTH
-#define DEPTH 16                                  // gate/up pages in flight per wave, held in registers
+#define DEPTH 16                                  // gate/up pages per wave held in registers
 #endif
 #ifndef NOWAIT
 #define NOWAIT 0                                  // 1: no hand-off waits; wrong results, times the stream alone
@@ -237,51 +237,67 @@ __device__ __forceinline__ void prepare(const half* src, const half* norm, float
 }
 
 // ---- a wave's rows of one projection ------------------------------------------------------
-// A window of WINDOW pages in registers.  start() loads the first WINDOW pages and returns, so a
-// phase's weights arrive while it waits for its input; run() consumes the rows and refills.
-// Everything is unrolled so every index is a constant: a run-time index would put the arrays in
-// scratch, whose accesses share vmcnt with the weight loads and would drain them on every page.
-// weights and scales point at this wave's first row.
-template <int ROWS, int PAGES, int WINDOW>
+// All pages of the phase, the first WINDOW in registers and the other HELD in shared memory.
+// start() issues the loads and returns, so a phase's weights arrive while it waits for its input;
+// run() consumes the rows.  Everything is unrolled so every index is a constant: a run-time index
+// would put the arrays in scratch, whose accesses share vmcnt with the weight loads and would drain
+// them on every page.  weights and scales point at this wave's first row, held at its own shared memory
+// (the same pointer in every lane: the hardware adds the lane's 16 bytes).
+template <int ROWS, int PAGES, int WINDOW, int HELD = 0>
 struct Rows {
     static constexpr int TOTAL = ROWS * PAGES, GP = PAGES * 16;
-    static_assert(WINDOW >= 1 && WINDOW <= TOTAL, "a window of the phase's pages");
+    static_assert(WINDOW >= 1 && HELD % 2 == 0 && WINDOW + HELD == TOTAL, "every page of the phase has a place");
     using u32x4 = __attribute__((ext_vector_type(4))) unsigned;
     const int8_t* weights;
     const half* scales;
+    uint4* held;
     u32x4 w[WINDOW];
-    unsigned short sc[WINDOW];
+    unsigned short sc[TOTAL];
 
     __device__ __forceinline__ void load(int j) {
         const int lane = threadIdx.x & 63;
-        w[j % WINDOW] = __builtin_amdgcn_raw_buffer_load_b128(rsrc(weights), lane * 16, j * PAGE, STREAM);
-        sc[j % WINDOW] = __builtin_amdgcn_raw_buffer_load_b16(rsrc(scales), (lane >> 2) * 2,
-                                                              ((j / PAGES) * GP + (j % PAGES) * 16) * 2, STREAM);
+        if (j < WINDOW)
+            w[j] = __builtin_amdgcn_raw_buffer_load_b128(rsrc(weights), lane * 16, j * PAGE, STREAM);
+        else
+            __builtin_amdgcn_raw_ptr_buffer_load_lds(
+                rsrc(weights), (__attribute__((address_space(3))) void*)(held + (j - WINDOW) * 64), 16, lane * 16,
+                j * PAGE, 0, STREAM);
+        sc[j] = __builtin_amdgcn_raw_buffer_load_b16(rsrc(scales), (lane >> 2) * 2,
+                                                     ((j / PAGES) * GP + (j % PAGES) * 16) * 2, STREAM);
     }
-    __device__ __forceinline__ void point(const int8_t* first_weights, const half* first_scales) {
+    __device__ __forceinline__ void point(const int8_t* first_weights, const half* first_scales, uint4* first_held = nullptr) {
         weights = first_weights;
         scales = first_scales;
+        held = first_held;
     }
-    __device__ __forceinline__ void start(const int8_t* first_weights, const half* first_scales) {
-        point(first_weights, first_scales);
+    __device__ __forceinline__ void start(const int8_t* first_weights, const half* first_scales, uint4* first_held = nullptr) {
+        point(first_weights, first_scales, first_held);
 #pragma unroll
-        for (int j = 0; j < WINDOW; ++j) load(j);
+        for (int j = 0; j < TOTAL; ++j) load(j);
     }
-    // Each lane's part of every row; consumed(j) runs when page j's registers are free.
+    // Each lane's part of every row; consumed(j) runs when page j's registers are free.  With HELD
+    // pages, the caller has waited for vmcnt 0 since start(): the shared-memory reads are inline asm,
+    // before which the compiler does not wait (it would drain the loads that consumed() issues).
     template <typename F>
     __device__ __forceinline__ void partial(const Act<PAGES>& act, float (&out)[ROWS], F&& consumed) {
+        const int lane = threadIdx.x & 63;
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) out[r] = 0.f;
+        u32x4 pair[2];   // two shared-memory pages per round trip
 #pragma unroll
         for (int j = 0; j < TOTAL; ++j) {
-            const u32x4 c = w[j % WINDOW];
-            const float s = __half2float(__ushort_as_half(sc[j % WINDOW]));
+            if (j >= WINDOW && (j - WINDOW) % 2 == 0) {
+                const auto at = (__attribute__((address_space(3))) const void*)(held + (j - WINDOW) * 64 + lane);
+                asm volatile("ds_read_b128 %0, %2\n\tds_read_b128 %1, %2 offset:1024\n\ts_waitcnt lgkmcnt(0)"
+                             : "=&v"(pair[0]), "=&v"(pair[1]) : "v"((unsigned)(uintptr_t)at) : "memory");
+            }
+            const u32x4 c = j < WINDOW ? w[j < WINDOW ? j : 0] : pair[(j - WINDOW) & 1];
+            const float s = __half2float(__ushort_as_half(sc[j]));
             const int q = j % PAGES;
             out[j / PAGES] += (float)page_dot(make_uint4(c[0], c[1], c[2], c[3]), act.q + 8 * q, act.sum[q]) * (act.scale[q] * s);
             // page j is used up before any later load is issued: the compiler would otherwise hoist
             // the loads over the arithmetic, hold both sets of registers and spill
             asm volatile("" : "+v"(out[j / PAGES]) :: "memory");
-            if (j + WINDOW < TOTAL) load(j + WINDOW);
             consumed(j);
         }
     }
@@ -498,12 +514,15 @@ struct alignas(16) ProjShared {
     alignas(16) half rows[64];   // this workgroup's outputs of o, gate/up (64) or down, stored 16 bytes at a time
     float rowval[24];        // QKV: this workgroup's 24 output rows, for the RoPE epilogue
 };
-// `whole_cu` makes the block larger than half of a CU's 160 KB, so every CU holds one workgroup
+// Shared memory of a workgroup.  The gate/up pages also make it larger than half of a CU's 160 KB, so
+// every CU holds one workgroup.
+constexpr int GU_HELD = GU_ROWS * PAGES4 - DEPTH;
 struct alignas(16) Scratch {
     union { ProjShared proj; AttnShared attn; };
-    char whole_cu[72 * 1024];
+    uint4 gu[WAVES][GU_HELD][64];
 };
-static_assert(sizeof(Scratch) > 80 * 1024, "one workgroup per CU");
+static_assert(PAGE == 64 * sizeof(uint4), "a page is 16 bytes per lane");
+static_assert(sizeof(Scratch) > 80 * 1024 && sizeof(Scratch) <= 160 * 1024, "one workgroup per CU");
 
 // Layer `index` of the launch.  h of the layer before it is awaited here, except for the first.
 // `qkv` holds this layer's QKV weights on entry and the next layer's on return: they load while
@@ -639,10 +658,10 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
     // ======================= o_proj: 4096 rows, 2 per wave ==================================
     // gate/up is left to the 224 workgroups without an attention head: a CU streams at most twice its
     // share of the bandwidth (bench_cu_rate.hip), so one that attended first would finish last, and
-    // 224 CUs saturate HBM.  Their first pages load here, behind o's, while the others attend.
+    // 224 CUs saturate HBM.  All their pages load here, behind o's, while the others attend.
     stamp(6);
     const bool feeds = blockIdx.x >= HEADS;
-    Rows<GU_ROWS, PAGES4, DEPTH> gu;
+    Rows<GU_ROWS, PAGES4, DEPTH, GU_HELD> gu;
     {
         const int row0 = 2 * g0;
         const unsigned residual = lane == 0 ? ld32<COHERENT>(h_in, row0 * 2) : 0u;
@@ -651,7 +670,8 @@ __device__ __forceinline__ void run_layer(const LayerRun& S, int index, unsigned
         o.start(W.o_w + (size_t)row0 * 2048, W.o_s + (size_t)row0 * GPROW4);
         if (feeds) {
             const size_t first = (size_t)(g0 - HEADS * WAVES) * GU_ROWS;
-            gu.start(W.gu_w + first * 2048, W.gu_s + first * GPROW4);
+            const int own = __builtin_amdgcn_readfirstlane(wave);
+            gu.start(W.gu_w + first * 2048, W.gu_s + first * GPROW4, &sh.gu[own][0][0]);
         }
         await(0, 0, HEADS, tag);
         prepare<HIDDEN, false>(attn_buf, nullptr, 0.f, W.t_o, sh.proj.act_q, sh.proj.qsum,
